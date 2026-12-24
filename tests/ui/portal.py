@@ -1,5 +1,5 @@
 """Runs a command on a bus whose desktop asks for less motion, and goes from light to dark and back
-every second and a half."""
+every half second."""
 import subprocess, sys, threading
 
 import gi
@@ -43,6 +43,6 @@ def run(*_):
 bus = Gio.bus_get_sync(Gio.BusType.SESSION)
 bus.register_object(PLACE, Gio.DBusNodeInfo.new_for_xml(SETTINGS).interfaces[0], answer, lambda *_: GLib.Variant("u", 2), None)
 Gio.bus_own_name_on_connection(bus, "org.freedesktop.portal.Desktop", Gio.BusNameOwnerFlags.NONE, lambda *_: threading.Thread(target=run).start(), None)
-GLib.timeout_add(1500, change)
+GLib.timeout_add(500, change)
 loop.run()
 sys.exit(code)

@@ -429,7 +429,7 @@ fn the_queue_must_record_the_same_file() {
     assert!(ready.wrong_in_queue(&Attrs::new()).is_some());
 }
 
-/// What each part of a print takes: PIDUF_PDF=<file> PIDUF_PAGES=<how many> ./dev test --release -- pixels_cost --ignored --nocapture
+/// What each part of a print takes: PIDUF_PDF=<file> PIDUF_PAGES=<how many> ./dev unit --release -- pixels_cost --ignored --nocapture
 #[test]
 #[ignore]
 fn pixels_cost() {

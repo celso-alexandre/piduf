@@ -1,6 +1,6 @@
 """A pretend CUPS on a private socket, so the screen tests print for real and touch no queue.
 
-It has no printers to list, accepts jobs for any name, and finishes a job one second after it is
+It has no printers to list, accepts jobs for any name, and finishes a job a third of a second after it is
 released. Asking about the queue "piduf-teste-estraga" damages the sheets in the cache folder. The queue
 "piduf-teste-troca" takes page images for something else, as a CUPS that does not know them."""
 import os, shutil, socket, struct, threading, time
@@ -129,7 +129,7 @@ class Cups:
                 + attribute(KEYWORD, "printer-state-reasons", "none") + attribute(BOOLEAN, "printer-is-accepting-jobs", 1) + attribute(URI, "device-uri", "file:///dev/null"))
 
     def state(self, job):
-        if job["state"] == PROCESSING and time.monotonic() - job["released"] > 1:
+        if job["state"] == PROCESSING and time.monotonic() - job["released"] > 0.33:
             job["state"] = COMPLETED
         return job["state"]
 

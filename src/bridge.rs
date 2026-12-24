@@ -369,7 +369,7 @@ fn run_print(r: &PrintRequest, handle: &Handle) -> Result<(), Halt> {
     }
     self::tell(handle, json!({"run": run, "step": 3, "job": job, "pdf": route == Route::Pdf}));
     loop {
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(300));
         let state = cups::job(job)?;
         match state.get("job-state").map(String::as_str) {
             Some("completed") => {

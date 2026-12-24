@@ -49,7 +49,7 @@ Steps {
             turn(0, "A4 " + sheet + ", 100% do tamanho, colorida"))
     }
     // A busy computer may draw nothing for longer than the real animation lasts, so after a look at its length it is slowed down.
-    todo: [["the art turns fast", () => {}, () => view.spinTime === 250 || fail("it takes " + view.spinTime + " ms")], ["one page only", () => { view.spinTime = 1500; enter(); view.setPrinters(printers()); view.typed = "1" }, () => rests(0) && turnButton.visible && turnButton.text === "Girar" && !button("Próxima folha") && !!button("Girar 90 graus no sentido horário")]]
+    todo: [["the art turns fast", () => {}, () => view.spinTime === 250 || fail("it takes " + view.spinTime + " ms")], ["one page only", () => { view.spinTime = 700; enter(); view.setPrinters(printers()); view.typed = "1" }, () => rests(0) && turnButton.visible && turnButton.text === "Girar" && !button("Próxima folha") && !!button("Girar 90 graus no sentido horário")]]
         .concat(round("em pé"))
         .concat([["both pages", () => view.typed = "1-2", () => settled() && view.sheet.pages.length === 2 && !!button("Próxima folha")], ["the lying page", () => view.at = 1, () => rests(0)]])
         .concat(round("deitada"))

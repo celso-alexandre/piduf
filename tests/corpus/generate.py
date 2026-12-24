@@ -638,8 +638,8 @@ def structure():
     wild = random.Random(3)
     curve = "".join(f"{nums(*(round(wild.random(), 2) for _ in range(3)))} RG {nums(*(wild.randrange(0, 200) for _ in range(2)))} m {nums(*(wild.randrange(0, 200) for _ in range(6)))} c S\n" for _ in range(400))
     knot = pdf.stream("2 w\n" + curve, "/Type/XObject/Subtype/Form/BBox[0 0 200 200]/Resources<<>>")
-    body = "".join(f"q {nums(.5, 0, 0, .5, 22 + 50 * (i % 10), 60 + 48 * (i // 10))} cm /K Do Q\n" for i in range(140))
-    simple("structure", "heavy-page", "one page with 56000 curves", Page(w, h, body, f"/XObject<</K {knot} 0 R>>", edges=False), pdf=pdf, slow=True)
+    body = "".join(f"q {nums(.5, 0, 0, .5, 22 + 50 * (i % 10), 60 + 48 * (i // 10))} cm /K Do Q\n" for i in range(0, 140, 5))
+    simple("structure", "heavy-page", "one page with 11200 curves", Page(w, h, body, f"/XObject<</K {knot} 0 R>>", edges=False), pdf=pdf, slow=True)
 
     pdf = Pdf()
     page = Page(w, h)

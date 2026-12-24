@@ -2,6 +2,11 @@
 
 A PDF reader for Linux that prints what it shows.
 
+> [!WARNING]
+> **Early software.** It was checked on real print queues, but hardly on paper yet. Try a cheap sheet before the good paper.
+
+It needs x86-64, Wayland and CUPS, and has only been used on Fedora 45 with KDE.
+
 Most readers hand a page to CUPS and let the queue or the printer rotate and scale it. Piduf builds the final sheet itself, previews that same file, and prints it with scaling off.
 
 Before a page prints it:
@@ -30,19 +35,23 @@ No program can see what comes out of the printer, so Piduf offers a test: "Testa
 ## Build
 
 Needs podman, Rust (see `.tool-versions`), cargo-deny, qpdf-libs, and Qt 6, CUPS and cairo with their development files.
-`check.sh` also needs Python 3 with PyGObject, `dbus-run-session` and Qt Quick Test. Its screen tests print to a pretend CUPS (`tests/ui/cups.py`) and touch no real queue.
+The tests also need Python 3 with PyGObject, `dbus-run-session` and Qt Quick Test. The screen tests print to a pretend CUPS (`tests/ui/cups.py`) and touch no real queue.
 
 ```sh
 ./dev                    # lists every command
 ./dev screen print many  # one screen test, with one of the PDFs of tests/ui/make.py
 ./dev shot sample test-ok # a picture of one screen, in target/shots
-./dev check              # scan, tests, a picture of each screen, attempts to escape from the sandbox
+./dev test               # what your changes can affect, side by side; a failed test is told at once
+./dev test ui::turn      # only these; --list shows every name
+./dev check              # scan, all tests, a picture of each screen, attempts to escape from the sandbox
 ./dev release            # the same, then the program in .dev/release
 ./install.sh             # installs that release for the current user; --default makes it the PDF reader
 piduf --conferir         # tries every queue with held jobs, prints nothing
 ```
 
 Crate code never runs on the host: `./dev` uses throwaway containers without network, home folder or git history, where only `target/` can be written. Do not run `cargo` here directly, and turn off build scripts and proc macros in your editor's rust-analyzer, which would run them on the host.
+
+`scripts/check.py` runs the tests, on the release build that ships. What passed is kept in `.dev/passed`, out of reach of the container, and counts for `./dev check` and `./dev release` only with exactly the same source files and installed programs. The scan always runs.
 
 ## Sandbox
 
@@ -65,8 +74,12 @@ Crate code never runs on the host: `./dev` uses throwaway containers without net
 
 ## Test files
 
-`tests/corpus/pdf` holds small PDFs of many kinds, all written by `tests/corpus/generate.py`; `index.json` says what each covers and where its marks must appear. `./dev test corpus` opens each one, builds the sheets, and compares them with the marks, with the original, with CUPS' page filter and with Ghostscript and `pdftoppm`, which it needs installed. Good files must raise no warning, and damaged ones must. `check.sh` also runs the slow files, in every scale and turn. Set `PIDUF_ONLY=turn` in `./dev shell` to pick files by name.
+`tests/corpus/pdf` holds small PDFs of many kinds, all written by `tests/corpus/generate.py`; `index.json` says what each covers and where its marks must appear. `./dev test corpus` opens each one, builds the sheets, and compares them with the marks, with the original, with CUPS' page filter and with Ghostscript and `pdftoppm`, which it needs installed. Good files must raise no warning, and damaged ones must. Every file goes through every scale and turn. Set `PIDUF_ONLY=turn` in `./dev shell` to pick files by name.
 
 Bugs that are still open are listed in `KNOWN`, in `src/corpus.rs`; the test fails when one of them is gone.
 
 The interface is in Brazilian Portuguese.
+
+## License
+
+GPL-3.0-only, see [LICENSE](LICENSE). It draws pages with [Poppler](https://poppler.freedesktop.org), which is GPL too.

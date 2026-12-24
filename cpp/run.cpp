@@ -10,6 +10,7 @@
 #include <QtQuick/QQuickImageProvider>
 #include <QtQuick/QQuickWindow>
 #include <QtCore/QThread>
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QTimer>
 #include <QtCore/QDebug>
 #include <QtDBus/QDBusConnection>
@@ -99,8 +100,31 @@ static void askMotion(QObject *window)
     const QString shot = qEnvironmentVariable("PIDUF_SHOT");
     if (!shot.isEmpty()) {
         QObject *root = engine.rootObjects().constFirst();
-        QTimer::singleShot(700, root, [root]() { QMetaObject::invokeMethod(root, "demo", Q_ARG(QVariant, qEnvironmentVariable("PIDUF_VIEW"))); });
-        if (qEnvironmentVariable("PIDUF_VIEW") == QLatin1String("zoom")) {
+        const bool zoom = qEnvironmentVariable("PIDUF_VIEW") == QLatin1String("zoom");
+        auto *steps = new QTimer(root);
+        // First the file, then the view, then the picture once the window has stopped changing.
+        QObject::connect(steps, &QTimer::timeout, root, [root, shot, zoom, begun = QElapsedTimer(), still = QElapsedTimer(), last = QImage()]() mutable {
+            if (!begun.isValid()) {
+                if (root->property("docs").toList().isEmpty()) {
+                    return;
+                }
+                QMetaObject::invokeMethod(root, "demo", Q_ARG(QVariant, qEnvironmentVariable("PIDUF_VIEW")));
+                begun.start();
+                still.start();
+            }
+            const QImage now = qobject_cast<QQuickWindow *>(root)->grabWindow();
+            if (now != last) {
+                last = now;
+                still.restart();
+            }
+            // The views have timers of up to 0.9 s, and some drawings never stop moving.
+            if (begun.elapsed() > 2300 || (!zoom && begun.elapsed() > 1300 && still.elapsed() > 450)) {
+                now.save(shot);
+                QCoreApplication::quit();
+            }
+        });
+        steps->start(50);
+        if (zoom) {
             // Real wheel events with Ctrl held, over the word in the sample.
             const auto turn = [root](int delta) {
                 auto *window = qobject_cast<QQuickWindow *>(root);
@@ -114,10 +138,6 @@ static void askMotion(QObject *window)
                 QTimer::singleShot(2300 + i * 60, root, [turn]() { turn(120); });
             }
         }
-        QTimer::singleShot(3000, root, [root, shot]() {
-            qobject_cast<QQuickWindow *>(root)->grabWindow().save(shot);
-            QCoreApplication::quit();
-        });
     }
     // PIDUF_TEST=<file.qml> runs a screen test: "frame" gets the raw colours the window shows at "points()".
     const QString test = qEnvironmentVariable("PIDUF_TEST");

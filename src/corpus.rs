@@ -356,8 +356,8 @@ fn child() {
 }
 
 fn spawn(entry: &Entry, full: bool) -> Vec<(String, String)> {
-    let limit = Duration::from_secs(if full { 240 } else { 20 });
-    let work = std::env::temp_dir().join(format!("piduf-corpus-{}-{}", std::process::id(), entry.file));
+    let limit = Duration::from_secs(if full && (entry.slow || entry.count > 12) { 240 } else { 20 });
+    let work = std::env::temp_dir().join(format!("piduf-corpus-{}-{}-{full}", std::process::id(), entry.file));
     std::fs::create_dir_all(&work).unwrap();
     let log = work.join("log");
     let mut child = Command::new("sh")
@@ -396,16 +396,21 @@ fn spawn(entry: &Entry, full: bool) -> Vec<(String, String)> {
     out
 }
 
-fn run(full: bool) {
+/// Every file in full: every scale in every turn. The long ones also page by page, in every turn at 100%.
+fn run() {
     let only = std::env::var("PIDUF_ONLY").ok();
-    let entries: Vec<Entry> = index().into_iter().filter(|e| (full || !e.slow) && only.as_ref().is_none_or(|o| e.file.contains(o.as_str()))).collect();
+    let entries: Vec<Entry> = index().into_iter().filter(|e| only.as_ref().is_none_or(|o| e.file.contains(o.as_str()))).collect();
+    let long = |e: &Entry| e.slow || e.count > 12;
+    // The longest first, so that none is left for the end.
+    let mut work: Vec<(&Entry, bool)> = entries.iter().map(|e| (e, true)).chain(entries.iter().filter(|e| e.count > 12).map(|e| (e, false))).collect();
+    work.sort_by_key(|w| !long(w.0));
     let (next, failures) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| {
-                while let Some(entry) = entries.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let found = spawn(entry, full);
+                while let Some((entry, full)) = work.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let found = spawn(entry, *full);
                     failures.lock().unwrap().extend(found.into_iter().map(|(step, text)| (entry.file.clone(), step, text)));
                 }
             });
@@ -430,13 +435,7 @@ fn run(full: bool) {
 /// PIDUF_ONLY=<part of a name> picks files.
 #[test]
 fn corpus() {
-    run(false);
-}
-
-#[test]
-#[ignore = "slow: check.sh runs it"]
-fn corpus_slow() {
-    run(true);
+    run();
 }
 
 #[test]

@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Everything that runs crate code runs here, in a throwaway container without network. Never run cargo on the host.
 #
-#   ./dev build | test | shell     offline
-#   ./dev ui                       screen tests, plus a picture of each screen in target/shots (offline)
-#   ./dev screen NAME PDF [SCALE]  one screen test, such as: ./dev screen print many
+#   ./dev build | shell            offline
+#   ./dev test                     what the changed files can affect, side by side
+#   ./dev test NAME...             only these, such as ui::turn, sandbox:: or corpus; --list shows all
+#   ./dev unit ARGUMENTS           cargo test
+#   ./dev screen NAME PDF [SCALE]  one screen test with any PDF of tests/ui/make.py, such as: ./dev screen print many
 #   ./dev shot PDF VIEW...         pictures of these views in target/shots, such as: ./dev shot sample test-start test-ok
-#   ./dev sandbox                  tries to escape from the installed program's sandbox, with decoys
 #   ./dev scan                     CVEs, yanked, age, licences, sources, checksums, build scripts, Fedora, secrets
 #   ./dev limits                   checks what crate code can reach in the container
-#   ./dev check                    scan, limits, test, ui, sandbox
+#   ./dev check                    the scan, and every test that has not passed on exactly these files and programs
 #   ./dev release                  check, then .dev/release: the only thing install.sh accepts
 #   ./dev gate-test                proves that a bad crate, stale data or a missing tool blocks a release
 #   ./dev review [--accept]        lists new build scripts and proc macros; --accept after reading them
@@ -18,7 +19,7 @@ set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
 here=$PWD
 data=${PIDUF_DEV_DATA:-${XDG_CACHE_HOME:-$HOME/.cache}/piduf-dev}
-cpus=${PIDUF_CPUS:-6}
+cpus=${PIDUF_CPUS:-8}
 max_days=7
 fail() { echo "dev: $*" >&2; exit 1; }
 
@@ -90,28 +91,27 @@ scan() {
   python3 -I scripts/secrets.py || bad=1
   [ $bad = 0 ] && echo "scan: PASSED" || { echo "scan: FAILED" >&2; return 1; }
 }
-build() { offline -- cargo build --locked --offline --quiet "$@"; }
-sandbox() {
-  offline -- bash -c 'cargo build --locked --offline --quiet && rustc --edition 2024 -O -o target/probe tests/sandbox/probe.rs'
-  python3 -I tests/sandbox/run.py target/debug/piduf target/probe
-}
-ui() { offline -- bash -c 'mkdir -p target/shots; [ -f target/shots/sample.pdf ] || python3 -I tests/sandbox/page.py target/shots/sample.pdf 4; sh ./check.sh'; }
-tests() { offline -- cargo test --locked --offline --quiet; }
 limits() { offline -- bash scripts/limits.sh; }
-check() { scan; limits; tests; ui; sandbox; }
+# The scan goes first: before it passes, no crate code runs.
+tested() { python3 -I scripts/check.py "$@"; }
 
 cmd=${1:-help}; shift || true
 case $cmd in
-  build) build "$@" ;;
-  test) offline -- cargo test --locked --offline "$@" ;;
+  build) offline -- cargo build --release --locked --offline --quiet "$@" ;;
+  test)
+    # Crates and build scripts are read by the scan before they run.
+    if ! sha256sum --status -c .dev/scanned-crates 2>/dev/null; then scan && sha256sum Cargo.toml Cargo.lock build.rs deny.toml scripts/reviewed.txt > .dev/scanned-crates; fi
+    tested test "$@" ;;
+  unit) offline -- cargo test --target-dir target/test --locked --offline "$@" ;;
   shell) offline -it -- bash ;;
-  ui) ui ;;
-  screen) offline -- bash -c 'mkdir -p target/shots && cargo build --locked --offline --quiet && python3 -I tests/ui/make.py target/shots && python3 -I tests/ui/run.py target/shots target/debug/piduf test "$1" "${3:-1}" "$2"' - "$@" ;;
-  shot) offline -- bash -c 'mkdir -p target/shots && cargo build --locked --offline --quiet && python3 -I tests/ui/make.py target/shots && pdf=$1 && shift && printf "%s\n" "$@" | xargs -P 4 -I@ python3 -I tests/ui/run.py target/shots target/debug/piduf shot @ 1 "$pdf"' - "$@" ;;
-  sandbox) sandbox ;;
+  ui) tested test ui:: pictures:: ;;
+  screen) offline -- bash -c 'cargo build --release --locked --offline --quiet && scripts/screens.sh test "$1:${3:-1}:$2"' - "$@" ;;
+  shot) offline -- bash -c 'cargo build --release --locked --offline --quiet && pdf=$1 && shift && scripts/screens.sh shot "${@/%/:1:$pdf}"' - "$@" ;;
+  sandbox) tested test sandbox:: ;;
   limits) limits ;;
+  inside) offline -- "$@" ;;
   scan) scan ;;
-  check) check ;;
+  check) scan; tested check "$@" ;;
   gate-test) offline -- python3 -I tests/gate/run.py inside; python3 -I tests/gate/run.py ;;
   review)
     if [ "${1:-}" != --accept ]; then review; [ ! -s .dev/unread ] || cat .dev/unread
@@ -131,13 +131,12 @@ case $cmd in
     fi ;;
   release)
     rm -rf .dev/release
-    check
-    offline -- bash -c 'rm -f target/release/piduf && cargo build --release --locked --offline --quiet'
-    # A build script could leave a link here; only a plain file goes out.
-    [ -f target/release/piduf ] && [ ! -L target/release ] && [ ! -L target/release/piduf ] || fail "target/release/piduf is not a plain file"
+    scan
+    tested check
+    # The very file that was tested, kept where no code in the container could change it.
     mkdir -p .dev/release
-    cp target/release/piduf .dev/release/piduf.bin; cp launcher/piduf icons/piduf.svg install.sh .dev/release/
+    cp .dev/build/piduf .dev/release/piduf.bin; cp launcher/piduf icons/piduf.svg install.sh .dev/release/
     (cd .dev/release && date +%s > scanned && sha256sum piduf.bin piduf piduf.svg install.sh scanned > SHA256SUMS)
     echo "dev: ready in .dev/release" ;;
-  *) sed -n '2,18p' "$0"; [ "$cmd" = help ] || exit 2 ;;
+  *) sed -n '2,17p' "$0"; [ "$cmd" = help ] || exit 2 ;;
 esac

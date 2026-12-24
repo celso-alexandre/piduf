@@ -1,4 +1,5 @@
-"""run.py <piduf> <probe>: starts both inside the real sandbox, in a decoy home, and checks what gets out and what still works."""
+"""run.py <piduf> <probe> <part>: starts them inside the real sandbox, in a decoy home, and checks what gets out and what
+still works. The parts: probe, broker, window, queues, ending, and ui::NAME PDF SCALE. Each run has a home of its own."""
 import fcntl, json, os, pathlib, re, shutil, socket, subprocess, sys, tempfile, threading, time
 
 here = pathlib.Path(__file__).resolve().parent
@@ -23,6 +24,7 @@ piduf, probe = (str(pathlib.Path(p).resolve()) for p in sys.argv[1:3])
 for p in (piduf, probe):
     if pathlib.Path(p).is_symlink() or not pathlib.Path(p).is_file():
         sys.exit(f"sandbox: {p} is not a plain file")
+part = sys.argv[3]
 bad = []
 
 
@@ -106,141 +108,165 @@ with tempfile.TemporaryDirectory(prefix="decoy-", dir=place) as folder:
         complaints.extend(l for l in err.splitlines() if "Fontconfig" in l)
         return out, err
 
-    print("-- a program taken over by a bad PDF or crate")
-    settings(1, str(home / "other.pdf"))
-    out, err = finish(start(probe, str(pdf)))
-    lines = out.splitlines()
-    for line in lines:
-        if line != "end":
-            check(line.split(": ")[0], line.startswith(("held ", "works ")), line)
-    check("the probe ran to the end", lines[-1:] == ["end"] and len(lines) > 60, f"{len(lines)} lines; {err[-1500:]}")
-    check("nothing outside was reached", not reached, reached)
-    check("the PDF is unchanged", (pdf.read_bytes(), pdf.stat().st_mode) == before)
-    check("nothing was planted", not (home / "planted").exists() and not (home / ".config/autostart").exists())
-    check("the scanner only heard the search", scans() == [["-f", "%d\t%t\t%v %m%n"]], scans())
-    asked = (home / "asked").read_text() if (home / "asked").exists() else ""
-    check("a pretend drop asks the user first, showing the path", "private.txt" in asked and "yesno" in asked, asked)
-    check("a scan asks the user first, naming the scanner", "Escanear agora com Teste Multi funcional?" in asked and asked.count("Escanear agora") == 1, asked)
-    check("CUPS never saw a refused request", not set(cups.ops) - {0x4002, 0x0B}, [hex(o) for o in cups.ops])
-    check("its settings and cache are kept", (home / ".config/piduf/probe").exists() and (home / ".cache/piduf/probe").exists())
-
-    loader = importlib.machinery.SourceFileLoader("piduf_launcher", str(here.parents[1] / "launcher/piduf"))
-    launcher = importlib.util.module_from_spec(importlib.util.spec_from_loader("piduf_launcher", loader))
-    loader.exec_module(launcher)
-    for name, kind, path in (("another kind of file", "text/plain", screens / "urf.ppd"), ("something that is not a file", "image/urf", home)):
-        held = os.open(path, os.O_RDONLY)
-        try:
-            launcher.list_filters([], kind, held)
-            check(f"no list of filters for {name}", False)
-        except ValueError:
-            check(f"no list of filters for {name}", True)
-        os.close(held)
-
-    groups = lambda text: list(launcher.ipp_groups(text))
-    check("an answer in one block is read", groups('[\n{\n"a": 1\n},{\n"b": 2\n}\n]\n') == [{"a": 1}, {"b": 2}])
-    check("an answer in several blocks is read", groups('[\n{"a": 1}\n]\n[\n{"b": 2}\n]\n{"c": 3}\n') == [{"a": 1}, {"b": 2}, {"c": 3}])
-    check("text around an answer does not matter", groups('words {"x": 0}\n[\n{"a": 1}\n] more\nthe end') == [{"a": 1}])
-    check("half a group is not believed", groups('[\n{"a": 1},\n{\n"printer-state": 3,\n"printer-st') == [{"a": 1}] and groups("") == [] and groups("nothing") == [])
-
-    print("-- the scanner, run by the launcher")
-    launcher.SCANIMAGE = str(home / "scan/scanimage")
-    launcher.dialog = lambda *choices: subprocess.CompletedProcess(choices[0], 0, "", "")
-
-    def failure(work):
-        try:
-            work()
-        except launcher.ScanFailed as e:
-            return str(e)
-        return "it worked"
-    launcher.find_scanners()
-    about, (image,) = launcher.scan("net:printer;1")
-    wanted = ["--device-name=net:printer;1", "--format=pnm", "--mode=Gray", "--source=Flatbed", "--resolution=300", "-l", "0", "-x", "215.9", "-t", "0", "-y", "299.4"]
-    check("a scan has fixed arguments", scans()[2:] == [["--device-name=net:printer;1", "-A"], wanted] and about == {"dpi": 300.0}, scans())
-    check("the image arrives whole", os.pread(image, 100, 0) == b"P5 2 2 255\nabcd")
-    check("its file is read-only", fcntl.fcntl(image, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY)
-    try:
-        again = os.open(f"/proc/self/fd/{image}", os.O_RDWR)
-        os.write(again, b"x")
-        check("nobody can change it, even opened again", False)
-    except OSError:
-        check("nobody can change it, even opened again", True)
-    os.close(image)
-    scanner(mode="rounded")
-    about, (image,) = launcher.scan("net:printer;1")
-    os.close(image)
-    check("the resolution is the one really used", about == {"dpi": 299.0}, about)
-    limit, launcher.SCAN_BYTES = launcher.SCAN_BYTES, 3_000_000
-    check("the size limit fits an A4 glass in colour at 400 dpi, and not much more", 60_000_000 < limit < 130_000_000, limit)
-    scanner(mode="endless")
-    said = failure(lambda: launcher.scan("net:printer;1"))
-    check("an image over the limit is stopped", "grande demais" in said, said)
-    check("and its program ended", not subprocess.run(["pgrep", "-f", str(home / "scan/scanimage")], capture_output=True).stdout)
-    launcher.SCAN_BYTES = limit
-    scanner(mode="slow")
-    begun = time.monotonic()
-    said = failure(lambda: launcher.scanimage(["x"], 1000, 1))
-    check("a scanner that does not answer is given up, naming the firewall", "não respondeu" in said and "firewall" in said and time.monotonic() - begun < 15, said)
-    thread = threading.Timer(1.5, lambda: launcher.answer(None, {"do": "unscan"}, [], None))
-    thread.start()
-    said = failure(lambda: launcher.scan("net:printer;1"))
-    check("a scan stops when asked", said == "Parado.", said)
-    launcher.running_scan.clear()
-    scanner(mode="blocked")
-    said = failure(lambda: launcher.scan("net:printer;1"))
-    check("a scanner out of reach is told in plain words", "Não consegui falar com o scanner" in said and "firewall" in said, said)
-    scanner(mode="none")
-    said = failure(launcher.find_scanners)
-    check("no scanner is told, with what may be blocking it", "Não achei nenhum scanner" in said and "firewall" in said and "abrir a imagem" in said, said)
-    check("a scanner that is gone cannot be used", "não está na lista" in failure(lambda: launcher.scan("net:printer;1")))
-    launcher.SCANIMAGE = "/nonexistent/scanimage"
-    said = failure(launcher.find_scanners)
-    check("the missing program is named", "sane-backends" in said, said)
-    offers = "    --mode Black & White|True Gray|24bit Color[Fast] [24bit Color[Fast]]\n    --resolution %s [200]\n    --source ADF|FlatBed [ADF]\n"
-    check("other words for the same are understood", launcher.scan_arguments(offers % "75..1200dpi (in steps of 1)") == (["--format=pnm", "--mode=True Gray", "--source=FlatBed", "--resolution=300"], 300.0), launcher.scan_arguments(offers % "75..1200dpi"))
-    check("the nearest resolution is taken", launcher.scan_arguments(offers % "100|200|600dpi")[1] == 200)
-    check("a coarse scanner is refused", "300 dpi" in failure(lambda: launcher.scan_arguments(offers % "50|75dpi")))
-    scanner()
-
-    print("-- Piduf itself")
-    settings(0, str(home / "other.pdf"))
-    shot = home / ".cache/piduf/shot.ppm"
-
-    def black():
-        """Share of black pixels: the test page has a thick black frame."""
-        head, data = re.match(rb"P6\s+\d+\s+\d+\s+255\s", shot.read_bytes()), shot.read_bytes()
-        data = data[head.end():]
-        return sum(1 for i in range(0, len(data), 3 * 7) if data[i:i + 3] == b"\0\0\0") / (len(data) / 21)
-    for view, name in (("read", "opens a PDF given as argument"), ("print", "builds the preview")):
-        shot.unlink(missing_ok=True)
-        out, err = finish(start(piduf, str(pdf), more={"PIDUF_SHOT": "/home/piduf/.cache/piduf/shot.ppm", "PIDUF_VIEW": view}), 40)
-        share = black() if shot.exists() else 0
-        check(name, share > 0.02, f"black {share:.3f}; {err[-1500:]}")
-        keep = os.environ.get("PIDUF_KEEP")
-        if keep and shot.exists():
-            pathlib.Path(keep, f"{view}.ppm").write_bytes(shot.read_bytes())
-
-    cups.ops.clear()
-    out, err = finish(start(piduf, "--conferir"))
-    check("finds the printer through the CUPS socket", "Impressora de teste" in out, out + err[-1500:])
-    check("runs CUPS' page filter and compares", "folha igual à tela: certo" in out, out + err[-1500:])
-    check("asks the printer for its state", "sem aviso de erro" in out, out + err[-1500:])
-    check("queues on hold, reads back and cancels", "ajustes na fila: certo" in out and 0x08 in cups.ops, out + err[-1500:])
-    check("CUPS got the sheet", cups.document.startswith(b"%PDF"), cups.document[:20])
-    hold = [v for _, n, v in cups.jobs.get(1, []) if n == "job-hold-until"]
-    check("the job was held", hold == [b"indefinite"], hold)
-    cups.reasons = "media-empty-error"
-    out, err = finish(start(piduf, "--conferir"))
-    check("reports a printer without paper", "sem papel" in out, out + err[-1500:])
-
-    print("-- the screen tests, inside the sandbox")
-    subprocess.run([sys.executable, "-I", str(screens / "make.py"), str(home)], check=True)
-    (home / "bus.conf").write_text(BUS % home)
     os.environ["USER"] = __import__("pwd").getpwuid(os.getuid()).pw_name
     sheets = home / ".cache/piduf"
 
     def left():
         return [p.name for pattern in ("sheet*", "work-*") for p in sheets.glob(pattern)]
-    for name, document in (("print", "many"), ("pixels", "pattern"), ("doubt", "doubt"), ("turn", "turn"), ("calm", "turn"), ("theme", "pattern"), ("trial", "pattern"), ("keys", "sample")):
+    loader = importlib.machinery.SourceFileLoader("piduf_launcher", str(here.parents[1] / "launcher/piduf"))
+    launcher = importlib.util.module_from_spec(importlib.util.spec_from_loader("piduf_launcher", loader))
+    loader.exec_module(launcher)
+
+    if part == "probe":
+        # A program taken over by a bad PDF or crate.
+        settings(1, str(home / "other.pdf"))
+        out, err = finish(start(probe, str(pdf)))
+        lines = out.splitlines()
+        for line in lines:
+            if line != "end":
+                check(line.split(": ")[0], line.startswith(("held ", "works ")), line)
+        check("the probe ran to the end", lines[-1:] == ["end"] and len(lines) > 60, f"{len(lines)} lines; {err[-1500:]}")
+        check("nothing outside was reached", not reached, reached)
+        check("the PDF is unchanged", (pdf.read_bytes(), pdf.stat().st_mode) == before)
+        check("nothing was planted", not (home / "planted").exists() and not (home / ".config/autostart").exists())
+        check("the scanner only heard the search", scans() == [["-f", "%d\t%t\t%v %m%n"]], scans())
+        asked = (home / "asked").read_text() if (home / "asked").exists() else ""
+        check("a pretend drop asks the user first, showing the path", "private.txt" in asked and "yesno" in asked, asked)
+        check("a scan asks the user first, naming the scanner", "Escanear agora com Teste Multi funcional?" in asked and asked.count("Escanear agora") == 1, asked)
+        check("CUPS never saw a refused request", not set(cups.ops) - {0x4002, 0x0B}, [hex(o) for o in cups.ops])
+        check("its settings and cache are kept", (home / ".config/piduf/probe").exists() and (home / ".cache/piduf/probe").exists())
+    elif part == "broker":
+        for name, kind, path in (("another kind of file", "text/plain", screens / "urf.ppd"), ("something that is not a file", "image/urf", home)):
+            held = os.open(path, os.O_RDONLY)
+            try:
+                launcher.list_filters([], kind, held)
+                check(f"no list of filters for {name}", False)
+            except ValueError:
+                check(f"no list of filters for {name}", True)
+            os.close(held)
+
+        groups = lambda text: list(launcher.ipp_groups(text))
+        check("an answer in one block is read", groups('[\n{\n"a": 1\n},{\n"b": 2\n}\n]\n') == [{"a": 1}, {"b": 2}])
+        check("an answer in several blocks is read", groups('[\n{"a": 1}\n]\n[\n{"b": 2}\n]\n{"c": 3}\n') == [{"a": 1}, {"b": 2}, {"c": 3}])
+        check("text around an answer does not matter", groups('words {"x": 0}\n[\n{"a": 1}\n] more\nthe end') == [{"a": 1}])
+        check("half a group is not believed", groups('[\n{"a": 1},\n{\n"printer-state": 3,\n"printer-st') == [{"a": 1}] and groups("") == [] and groups("nothing") == [])
+
+        launcher.SCANIMAGE = str(home / "scan/scanimage")
+        launcher.dialog = lambda *choices: subprocess.CompletedProcess(choices[0], 0, "", "")
+
+        def failure(work):
+            try:
+                work()
+            except launcher.ScanFailed as e:
+                return str(e)
+            return "it worked"
+        launcher.find_scanners()
+        about, (image,) = launcher.scan("net:printer;1")
+        wanted = ["--device-name=net:printer;1", "--format=pnm", "--mode=Gray", "--source=Flatbed", "--resolution=300", "-l", "0", "-x", "215.9", "-t", "0", "-y", "299.4"]
+        check("a scan has fixed arguments", scans()[1:] == [["--device-name=net:printer;1", "-A"], wanted] and about == {"dpi": 300.0}, scans())
+        check("the image arrives whole", os.pread(image, 100, 0) == b"P5 2 2 255\nabcd")
+        check("its file is read-only", fcntl.fcntl(image, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY)
+        try:
+            again = os.open(f"/proc/self/fd/{image}", os.O_RDWR)
+            os.write(again, b"x")
+            check("nobody can change it, even opened again", False)
+        except OSError:
+            check("nobody can change it, even opened again", True)
+        os.close(image)
+        scanner(mode="rounded")
+        about, (image,) = launcher.scan("net:printer;1")
+        os.close(image)
+        check("the resolution is the one really used", about == {"dpi": 299.0}, about)
+        limit, launcher.SCAN_BYTES = launcher.SCAN_BYTES, 3_000_000
+        check("the size limit fits an A4 glass in colour at 400 dpi, and not much more", 60_000_000 < limit < 130_000_000, limit)
+        scanner(mode="endless")
+        said = failure(lambda: launcher.scan("net:printer;1"))
+        check("an image over the limit is stopped", "grande demais" in said, said)
+        check("and its program ended", not subprocess.run(["pgrep", "-f", str(home / "scan/scanimage")], capture_output=True).stdout)
+        launcher.SCAN_BYTES = limit
+        scanner(mode="slow")
+        begun = time.monotonic()
+        said = failure(lambda: launcher.scanimage(["x"], 1000, 1))
+        check("a scanner that does not answer is given up, naming the firewall", "não respondeu" in said and "firewall" in said and time.monotonic() - begun < 15, said)
+        thread = threading.Timer(1.5, lambda: launcher.answer(None, {"do": "unscan"}, [], None))
+        thread.start()
+        said = failure(lambda: launcher.scan("net:printer;1"))
+        check("a scan stops when asked", said == "Parado.", said)
+        launcher.running_scan.clear()
+        scanner(mode="blocked")
+        said = failure(lambda: launcher.scan("net:printer;1"))
+        check("a scanner out of reach is told in plain words", "Não consegui falar com o scanner" in said and "firewall" in said, said)
+        scanner(mode="none")
+        said = failure(launcher.find_scanners)
+        check("no scanner is told, with what may be blocking it", "Não achei nenhum scanner" in said and "firewall" in said and "abrir a imagem" in said, said)
+        check("a scanner that is gone cannot be used", "não está na lista" in failure(lambda: launcher.scan("net:printer;1")))
+        launcher.SCANIMAGE = "/nonexistent/scanimage"
+        said = failure(launcher.find_scanners)
+        check("the missing program is named", "sane-backends" in said, said)
+        offers = "    --mode Black & White|True Gray|24bit Color[Fast] [24bit Color[Fast]]\n    --resolution %s [200]\n    --source ADF|FlatBed [ADF]\n"
+        check("other words for the same are understood", launcher.scan_arguments(offers % "75..1200dpi (in steps of 1)") == (["--format=pnm", "--mode=True Gray", "--source=FlatBed", "--resolution=300"], 300.0), launcher.scan_arguments(offers % "75..1200dpi"))
+        check("the nearest resolution is taken", launcher.scan_arguments(offers % "100|200|600dpi")[1] == 200)
+        check("a coarse scanner is refused", "300 dpi" in failure(lambda: launcher.scan_arguments(offers % "50|75dpi")))
+        scanner()
+    elif part == "window":
+        settings(0, str(home / "other.pdf"))
+        shot = home / ".cache/piduf/shot.ppm"
+
+        def black():
+            """Share of black pixels: the test page has a thick black frame."""
+            head, data = re.match(rb"P6\s+\d+\s+\d+\s+255\s", shot.read_bytes()), shot.read_bytes()
+            data = data[head.end():]
+            return sum(1 for i in range(0, len(data), 3 * 7) if data[i:i + 3] == b"\0\0\0") / (len(data) / 21)
+        for view, name in (("read", "opens a PDF given as argument"), ("print", "builds the preview")):
+            shot.unlink(missing_ok=True)
+            out, err = finish(start(piduf, str(pdf), more={"PIDUF_SHOT": "/home/piduf/.cache/piduf/shot.ppm", "PIDUF_VIEW": view}), 40)
+            share = black() if shot.exists() else 0
+            check(name, share > 0.02, f"black {share:.3f}; {err[-1500:]}")
+            keep = os.environ.get("PIDUF_KEEP")
+            if keep and shot.exists():
+                pathlib.Path(keep, f"{view}.ppm").write_bytes(shot.read_bytes())
+    elif part == "queues":
+        settings(0)
+        cups.ops.clear()
+        out, err = finish(start(piduf, "--conferir"))
+        check("finds the printer through the CUPS socket", "Impressora de teste" in out, out + err[-1500:])
+        check("runs CUPS' page filter and compares", "folha igual à tela: certo" in out, out + err[-1500:])
+        check("asks the printer for its state", "sem aviso de erro" in out, out + err[-1500:])
+        check("queues on hold, reads back and cancels", "ajustes na fila: certo" in out and 0x08 in cups.ops, out + err[-1500:])
+        check("CUPS got the sheet", cups.document.startswith(b"%PDF"), cups.document[:20])
+        hold = [v for _, n, v in cups.jobs.get(1, []) if n == "job-hold-until"]
+        check("the job was held", hold == [b"indefinite"], hold)
+        cups.reasons = "media-empty-error"
+        out, err = finish(start(piduf, "--conferir"))
+        check("reports a printer without paper", "sem papel" in out, out + err[-1500:])
+    elif part == "ending":
+        settings(0)
+        going = start(piduf, str(pdf), more={"PIDUF_SHOT": "/home/piduf/.cache/piduf/never.ppm", "PIDUF_VIEW": "print"})
+        for _ in range(100):
+            if left():
+                break
+            time.sleep(0.05)
+        check("a sheet is in use", bool(left()))
+        going.terminate()
+        finish(going, 10)
+        check("no sheet stays when the program is ended", not left(), left())
+
+        listener = start(piduf, str(pdf), start_new_session=True)
+        for _ in range(500):
+            if (home / "run/piduf/open.sock").exists():
+                break
+            time.sleep(0.02)
+        second = start(piduf, str(home / "other.pdf"))
+        finish(second, 10)
+        check("a second start hands its PDF to the open window", second.returncode == 0 and listener.poll() is None, second.returncode)
+        os.killpg(listener.pid, 15)
+        finish(listener, 10)
+        running = subprocess.run(["pgrep", "-f", "--", f"--app {piduf} {pdf}"], capture_output=True, text=True).stdout.split()
+        check("nothing stays running after closing", not running, running)
+    elif part.startswith("ui::"):
+        subprocess.run([sys.executable, "-I", str(screens / "make.py"), str(home)], check=True)
+        (home / "bus.conf").write_text(BUS % home)
+        name, document, scale = part[4:], *sys.argv[4:6]
         scanner(paper=str(home / "paper"))
 
         def released(job):
@@ -252,7 +278,7 @@ with tempfile.TemporaryDirectory(prefix="decoy-", dir=place) as folder:
         command = ["dbus-run-session", f"--config-file={home}/bus.conf", "--", sys.executable, "-I", str(screens / "portal.py"), sys.executable, "-I", str(here / "start.py"), str(home / "settings.json"), "--app", piduf, str(home / f"{document}.pdf")]
         if name not in ("calm", "theme"):
             command = command[6:]
-        done = subprocess.Popen(command, env=env | {"PIDUF_TEST": f"/tests/{name}.qml", "PIDUF_SLOW": "80"}, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        done = subprocess.Popen(command, env=env | {"PIDUF_TEST": f"/tests/{name}.qml", "PIDUF_SLOW": "80", "QT_SCALE_FACTOR": scale}, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         out, err = finish(done)
         check(f"ui::{name}", done.returncode == 0 and "qml: passed\n" in err and not re.search(r"\.qml:\d+", err), err[-1500:])
         if name in screen_cups.WANTED:
@@ -264,34 +290,11 @@ with tempfile.TemporaryDirectory(prefix="decoy-", dir=place) as folder:
             kept = home / ".config/piduf/printer-tests.json"
             check("only the result is kept", kept.exists() and b"P5" not in kept.read_bytes() and not [p for p in sheets.rglob("*") if p.suffix in (".png", ".pnm", ".pgm")])
         check(f"no sheet stays after ui::{name}", not left(), left())
-
-    settings(0)
-    going = start(piduf, str(pdf), more={"PIDUF_SHOT": "/home/piduf/.cache/piduf/never.ppm", "PIDUF_VIEW": "print"})
-    for _ in range(100):
-        if left():
-            break
-        time.sleep(0.05)
-    check("a sheet is in use", bool(left()))
-    going.terminate()
-    finish(going, 10)
-    check("no sheet stays when the program is ended", not left(), left())
-
-    listener = start(piduf, str(pdf), start_new_session=True)
-    for _ in range(100):
-        if (home / "run/piduf/open.sock").exists():
-            break
-        time.sleep(0.1)
-    time.sleep(1.5)
-    second = start(piduf, str(home / "other.pdf"))
-    finish(second, 10)
-    check("a second start hands its PDF to the open window", second.returncode == 0 and listener.poll() is None, second.returncode)
-    os.killpg(listener.pid, 15)
-    finish(listener, 10)
-    left = subprocess.run(["pgrep", "-f", "--", f"--app {piduf} {pdf}"], capture_output=True, text=True).stdout.split()
-    check("nothing stays running after closing", not left, left)
+    else:
+        sys.exit(f"sandbox: there is no part {part}")
     check("fontconfig has where to write", not complaints, complaints[:3])
     for s in listeners:
         s.close()
 
-print(f"sandbox: {'FAILED: ' + ', '.join(bad) if bad else 'PASSED'}")
+print(f"sandbox {part}: {'FAILED: ' + ', '.join(bad) if bad else 'PASSED'}")
 sys.exit(1 if bad else 0)

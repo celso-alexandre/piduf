@@ -52,5 +52,5 @@ Newest first. An issue moves to Fixed only when a test covers it; the name of th
 - [x] "Fila" was not a clear name: now "Impressões", or "Imprimindo" with a count. `ui::bars`.
 - [x] Zoom gave no feedback and did not follow the mouse. `ui::zoom`.
 - [x] Window ignored the system's dark theme. `ui::theme`.
-- [x] Program refused to start on a newer Qt. `release::no_private_qt`, in `check.sh`.
+- [x] Program refused to start on a newer Qt. `release::no_private_qt`, in `scripts/private.sh`.
 - [x] Preview sheets were left in the cache after closing. Every `ui::` test fails if one stays.
