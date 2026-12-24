@@ -1,0 +1,92 @@
+*PPD-Adobe: "4.3"
+*FormatVersion: "4.3"
+*FileVersion: "2.4"
+*LanguageVersion: English
+*LanguageEncoding: ISOLatin1
+*PSVersion: "(3010.000) 0"
+*LanguageLevel: "3"
+*FileSystem: False
+*PCFileName: "ippeve.ppd"
+*Manufacturer: "Test"
+*ModelName: "Printer"
+*Product: "(Printer)"
+*NickName: "Printer - IPP Everywhere"
+*ShortNickName: "Printer - IPP Everywhere"
+*ColorDevice: False
+*cupsVersion: 2.4
+*cupsSNMPSupplies: False
+*cupsFilter2: "image/jpeg image/jpeg 0 -"
+*cupsManualCopies: True
+*cupsFilter2: "image/urf image/urf 100 -"
+*cupsUrfSupported: "CP1,PQ4-5,OB9,OFU0,RS360-720,SRGB24,W8,DM3,IS1,V1.4,MT1-8-11"
+*OpenUI *PageSize: PickOne
+*OrderDependency: 10 AnySetup *PageSize
+*DefaultPageSize: A4
+*PageSize A4: "<</PageSize[595.275590551181 841.889763779528]>>setpagedevice"
+*PageSize A4.Borderless: "<</PageSize[595.275590551181 841.889763779528]>>setpagedevice"
+*PageSize A5: "<</PageSize[419.527559055118 595.275590551181]>>setpagedevice"
+*PageSize A5.Borderless: "<</PageSize[419.527559055118 595.275590551181]>>setpagedevice"
+*PageSize Letter: "<</PageSize[612 792]>>setpagedevice"
+*PageSize Letter.Borderless: "<</PageSize[612 792]>>setpagedevice"
+*CloseUI: *PageSize
+*OpenUI *PageRegion: PickOne
+*OrderDependency: 10 AnySetup *PageRegion
+*DefaultPageRegion: A4
+*PageRegion A4: "<</PageSize[595.275590551181 841.889763779528]>>setpagedevice"
+*PageRegion A4.Borderless: "<</PageSize[595.275590551181 841.889763779528]>>setpagedevice"
+*PageRegion A5: "<</PageSize[419.527559055118 595.275590551181]>>setpagedevice"
+*PageRegion A5.Borderless: "<</PageSize[419.527559055118 595.275590551181]>>setpagedevice"
+*PageRegion Letter: "<</PageSize[612 792]>>setpagedevice"
+*PageRegion Letter.Borderless: "<</PageSize[612 792]>>setpagedevice"
+*CloseUI: *PageRegion
+*DefaultImageableArea: A4
+*DefaultPaperDimension: A4
+*ImageableArea A4: "8.503937007874 8.503937007874 586.771653543307 833.385826771654"
+*PaperDimension A4: "595.275590551181 841.889763779528"
+*ImageableArea A4.Borderless: "0 0 595.275590551181 841.889763779528"
+*PaperDimension A4.Borderless: "595.275590551181 841.889763779528"
+*ImageableArea A5: "8.503937007874 8.503937007874 411.023622047244 586.771653543307"
+*PaperDimension A5: "419.527559055118 595.275590551181"
+*ImageableArea A5.Borderless: "0 0 419.527559055118 595.275590551181"
+*PaperDimension A5.Borderless: "419.527559055118 595.275590551181"
+*ImageableArea Letter: "8.503937007874 8.503937007874 603.496062992126 783.496062992126"
+*PaperDimension Letter: "612 792"
+*ImageableArea Letter.Borderless: "0 0 612 792"
+*PaperDimension Letter.Borderless: "612 792"
+*OpenUI *InputSlot: PickOne
+*OrderDependency: 10 AnySetup *InputSlot
+*DefaultInputSlot: Auto
+*InputSlot Auto: "<</MediaPosition 0>>setpagedevice"
+*InputSlot Main: "<</MediaPosition 1>>setpagedevice"
+*CloseUI: *InputSlot
+*OpenUI *MediaType: PickOne
+*OrderDependency: 10 AnySetup *MediaType
+*DefaultMediaType: Unknown
+*MediaType Stationery: "<</MediaType(Stationery)>>setpagedevice"
+*MediaType PhotographicGlossy: "<</MediaType(PhotographicGlossy)>>setpagedevice"
+*MediaType PhotographicMatte: "<</MediaType(PhotographicMatte)>>setpagedevice"
+*CloseUI: *MediaType
+*DefaultResolution: 360dpi
+*OpenUI *cupsPrintQuality: PickOne
+*OrderDependency: 10 AnySetup *cupsPrintQuality
+*DefaultcupsPrintQuality: Normal
+*cupsPrintQuality Draft: "<</HWResolution[360 180]>>setpagedevice"
+*cupsPrintQuality Normal: "<</HWResolution[360 360]>>setpagedevice"
+*cupsPrintQuality High: "<</HWResolution[720 720]>>setpagedevice"
+*CloseUI: *cupsPrintQuality
+*% ColorModel from urf-supported
+*OpenUI *ColorModel: PickOne
+*OrderDependency: 10 AnySetup *ColorModel
+*ColorModel RGB: "<</cupsColorSpace 19/cupsBitsPerColor 8/cupsColorOrder 0/cupsCompression 0>>setpagedevice"
+*ColorModel Gray: "<</cupsColorSpace 18/cupsBitsPerColor 8/cupsColorOrder 0/cupsCompression 0>>setpagedevice"
+*DefaultColorModel: RGB
+*CloseUI: *ColorModel
+*OpenUI *Duplex: PickOne
+*OrderDependency: 10 AnySetup *Duplex
+*DefaultDuplex: None
+*Duplex None: "<</Duplex false>>setpagedevice"
+*Duplex DuplexNoTumble: "<</Duplex true/Tumble false>>setpagedevice"
+*Duplex DuplexTumble: "<</Duplex true/Tumble true>>setpagedevice"
+*CloseUI: *Duplex
+*cupsBackSide: Rotated
+*cupsSingleFile: true

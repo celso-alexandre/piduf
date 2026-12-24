@@ -1,9 +1,14 @@
+use crate::guard;
 use crate::pdf::Document;
-use crate::sheet::{Paper, difference};
+use crate::pixels::Ready;
+use crate::sheet::{Checked, Halt, Paper, Watch, local_difference, page_difference};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 type Ptr = *mut c_void;
 pub type Attrs = HashMap<String, String>;
@@ -29,6 +34,7 @@ unsafe extern "C" {
     fn ippGetName(attr: Ptr) -> *const c_char;
     fn ippAttributeString(attr: Ptr, buffer: *mut c_char, size: usize) -> usize;
     fn ippDelete(ipp: Ptr);
+    fn kill(pid: c_int, signal: c_int) -> c_int;
 }
 
 const CANCEL: c_int = 0x08;
@@ -40,6 +46,7 @@ const RELEASE: c_int = 0x0d;
 const GET_DEFAULT: c_int = 0x4001;
 const GET_PRINTERS: c_int = 0x4002;
 const MAX_DIFFERENCE: f64 = 0.12;
+const SILENT: &str = "A impressora não respondeu. Veja se está ligada e conectada.";
 
 extern "C" fn no_password(_: *const c_char, _: Ptr, _: *const c_char, _: *const c_char, _: Ptr) -> *const c_char {
     std::ptr::null()
@@ -252,6 +259,12 @@ pub fn printer_problem(name: &str) -> Result<Option<String>, String> {
     if let Some(problem) = state_problem(&queue) {
         return Ok(Some(problem));
     }
+    if guard::active() {
+        return Ok(match guard::printer(name)? {
+            Some(attrs) => state_problem(&attrs),
+            None => Some(SILENT.into()),
+        });
+    }
     let device = queue.get("device-uri").cloned().unwrap_or_default();
     let Some((scheme, rest)) = device.split_once("://").filter(|(s, _)| *s == "ipp" || *s == "ipps") else { return Ok(None) };
     let (address, path) = rest.split_once('/').unwrap_or((rest, ""));
@@ -261,7 +274,7 @@ pub fn printer_problem(name: &str) -> Result<Option<String>, String> {
     let http = unsafe { httpConnect2(c(host).as_ptr(), port, std::ptr::null_mut(), 0, if scheme == "ipps" { 3 } else { 0 }, 1, 5000, &mut cancel) };
     if http.is_null() {
         eprintln!("piduf: {device}: {}", text(unsafe { cupsLastErrorString() }));
-        return Ok(Some("A impressora não respondeu. Veja se está ligada e conectada.".into()));
+        return Ok(Some(SILENT.into()));
     }
     let answer = request(http, &format!("/{path}"), GET_PRINTER, &[("printer-uri", Value::Uri(&device))]);
     unsafe { httpClose(http) };
@@ -269,7 +282,7 @@ pub fn printer_problem(name: &str) -> Result<Option<String>, String> {
         Ok(list) => Ok(list.first().and_then(state_problem)),
         Err(e) => {
             eprintln!("piduf: {device}: {e}");
-            Ok(Some("A impressora não respondeu. Veja se está ligada e conectada.".into()))
+            Ok(Some(SILENT.into()))
         }
     }
 }
@@ -297,20 +310,90 @@ pub fn job_options(paper: &str, copies: u32, options: &[(String, String)]) -> Ve
 }
 
 /// Runs CUPS' own page filter on the sheet and compares it with the preview.
-pub fn rehearse(sheet: &Path, ppd: &str, options: &[(String, String)], work: &Path) -> Result<(), String> {
-    let mut command = Command::new("/usr/sbin/cupsfilter");
-    command.args(["-p", ppd, "-i", "application/pdf", "-m", "application/vnd.cups-pdf"]);
-    for (k, v) in options.iter().filter(|(k, _)| !["copies", "sides"].contains(&k.as_str())) {
-        command.arg("-o").arg(format!("{k}={v}"));
-    }
-    let result = command.arg(sheet).output().map_err(|e| format!("Não consegui conferir a folha: {e}"))?;
+pub fn rehearse(sheet: &Checked, ppd: &str, options: &[(String, String)], work: &Path, watch: &Watch) -> Result<(), Halt> {
+    let failed = |e: std::io::Error| format!("Não consegui conferir a folha: {e}");
     let out = work.join("cups.pdf");
-    std::fs::write(&out, &result.stdout).map_err(|e| e.to_string())?;
-    let (Ok(a), Ok(b), true) = (Document::open(sheet, None), Document::open(&out, None), result.status.success()) else {
-        return Err("Não consegui conferir a folha com o CUPS.".into());
+    let file = File::create(&out).map_err(failed)?;
+    let filtered: Vec<(String, String)> = options.iter().filter(|(k, _)| !["copies", "sides"].contains(&k.as_str())).cloned().collect();
+    let worked = if guard::active() {
+        let (pages, printer) = (File::open(sheet.path()).map_err(failed)?, File::open(ppd).map_err(failed)?);
+        let done = guard::rehearse(&filtered, &pages, &printer, &file, watch.stopped);
+        if (watch.stopped)() {
+            return Err(Halt::Cancelled);
+        }
+        done?
+    } else {
+        page_filter(sheet.path(), ppd, &filtered, file, watch)?
     };
-    let d = difference(&a, &b);
-    if d > MAX_DIFFERENCE { Err(format!("O CUPS mudaria a página: ela sairia diferente da tela ({:.0}%).", d * 100.0)) } else { Ok(()) }
+    let (Ok(a), Ok(b), true) = (Document::open_plain(sheet.path(), None), Document::open_plain(&out, None), worked) else {
+        return Err("Não consegui conferir a folha com o CUPS.".to_string().into());
+    };
+    same_pages(&a, &b, watch)
+}
+
+fn same_pages(sheet: &Document, filtered: &Document, watch: &Watch) -> Result<(), Halt> {
+    let (wanted, got) = (sheet.sizes.len(), filtered.sizes.len());
+    if wanted != got {
+        return Err(format!("O CUPS mandaria {got} folhas em vez de {wanted}.").into());
+    }
+    for i in 0..wanted {
+        watch.at(i + 1, wanted)?;
+        let d = page_difference(sheet, filtered, i);
+        let spot = local_difference(sheet, filtered, i).ok_or_else(|| format!("Não consegui conferir a folha {} com o CUPS.", i + 1))?;
+        if d > MAX_DIFFERENCE {
+            return Err(format!("O CUPS mudaria a folha {}: ela sairia diferente da tela ({:.0}%).", i + 1, d * 100.0).into());
+        }
+        if spot.differs() {
+            return Err(Halt::at(format!("O CUPS mudaria a folha {} na área marcada: ela sairia diferente da tela.", i + 1), i, &spot, sheet.sizes[i]));
+        }
+    }
+    Ok(())
+}
+
+fn page_filter(sheet: &Path, ppd: &str, options: &[(String, String)], out: File, watch: &Watch) -> Result<bool, Halt> {
+    let mut command = Command::new("/usr/sbin/cupsfilter");
+    command.args(["-p", ppd, "-i", "application/pdf", "-m", "application/vnd.cups-pdf"]).args(as_arguments(options)).arg(sheet).stdout(out);
+    follow(command, watch).map(|(good, _)| good)
+}
+
+fn as_arguments(options: &[(String, String)]) -> Vec<String> {
+    options.iter().flat_map(|(k, v)| ["-o".to_string(), format!("{k}={v}")]).collect()
+}
+
+/// Whether it worked, and what it wrote if `stdout` is a pipe. The output must be short.
+fn follow(mut command: Command, watch: &Watch) -> Result<(bool, String), Halt> {
+    let failed = |e: std::io::Error| format!("Não consegui conferir a folha: {e}");
+    let mut child = command.stdin(Stdio::null()).stderr(Stdio::null()).spawn().map_err(failed)?;
+    loop {
+        if let Some(status) = child.try_wait().map_err(failed)? {
+            let mut text = String::new();
+            if let Some(mut out) = child.stdout.take() {
+                out.read_to_string(&mut text).map_err(failed)?;
+            }
+            return Ok((status.success(), text));
+        }
+        if (watch.stopped)() {
+            // Asked to end, not killed: it stops its own filters.
+            unsafe { kill(child.id() as c_int, 15) };
+            let _ = child.wait();
+            return Err(Halt::Cancelled);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The filters this queue runs on a file of this kind, one a line.
+pub fn filters(ppd: &Path, mime: &str, options: &[(String, String)], watch: &Watch) -> Result<String, Halt> {
+    let (good, text) = if guard::active() {
+        let printer = File::open(ppd).map_err(|e| e.to_string())?;
+        guard::filters(options, &printer, mime, watch.stopped)?
+    } else {
+        let mut command = Command::new("/usr/sbin/cupsfilter");
+        // It only wants a file that exists: nothing is run.
+        command.args(["--list-filters", "-e", "-m", "printer/piduf", "-i", mime, "-p"]).arg(ppd).args(as_arguments(options)).arg(ppd).stdout(Stdio::piped());
+        follow(command, watch)?
+    };
+    if good { Ok(text) } else { Err("o CUPS não disse o que faria com as páginas prontas".to_string().into()) }
 }
 
 pub fn wrong_settings(asked: &[(String, String)], got: &Attrs) -> Vec<String> {
@@ -348,8 +431,40 @@ pub fn job(id: i32) -> Result<Attrs, String> {
     on_job(GET_JOB, id)?.into_iter().next().ok_or_else(|| "O trabalho sumiu da fila.".into())
 }
 
+/// What may be queued: only files that went through their checks.
+pub trait Proven {
+    fn file(&self) -> &Path;
+}
+
+impl Proven for Checked {
+    fn file(&self) -> &Path {
+        self.path()
+    }
+}
+
+impl Proven for Ready {
+    fn file(&self) -> &Path {
+        self.path()
+    }
+}
+
+/// Why a job is not in the queue. `stuck`: it is, on hold, and could not be cancelled.
+#[derive(Debug)]
+pub struct Refusal {
+    pub text: String,
+    pub stuck: bool,
+}
+
+/// Cancels a job on hold that is not what was asked for.
+pub fn take_back(job: i32, text: String) -> Refusal {
+    match cancel(job) {
+        Ok(()) => Refusal { text, stuck: false },
+        Err(e) => Refusal { text: format!("{text}\nNão consegui cancelar o trabalho {job}, que está pausado: {e}"), stuck: true },
+    }
+}
+
 /// Queues the job on hold and checks what CUPS recorded. The caller releases it.
-pub fn send_held(sheet: &Path, title: &str, queue: &str, options: &[(String, String)]) -> Result<i32, String> {
+pub fn send_held(what: &dyn Proven, title: &str, queue: &str, options: &[(String, String)]) -> Result<i32, Refusal> {
     let id = unsafe {
         cupsSetPasswordCB2(no_password, std::ptr::null_mut());
         let mut raw: Ptr = std::ptr::null_mut();
@@ -358,12 +473,12 @@ pub fn send_held(sheet: &Path, title: &str, queue: &str, options: &[(String, Str
             n = cupsAddOption(c(k).as_ptr(), c(v).as_ptr(), n, &mut raw);
         }
         n = cupsAddOption(c("job-hold-until").as_ptr(), c("indefinite").as_ptr(), n, &mut raw);
-        let id = cupsPrintFile2(std::ptr::null_mut(), c(queue).as_ptr(), c(&sheet.to_string_lossy()).as_ptr(), c(title).as_ptr(), n, raw);
+        let id = cupsPrintFile2(std::ptr::null_mut(), c(queue).as_ptr(), c(&what.file().to_string_lossy()).as_ptr(), c(title).as_ptr(), n, raw);
         cupsFreeOptions(n, raw);
         id
     };
     if id == 0 {
-        return Err(format!("A fila recusou a impressão: {}", text(unsafe { cupsLastErrorString() })));
+        return Err(Refusal { text: format!("A fila recusou a impressão: {}", text(unsafe { cupsLastErrorString() })), stuck: false });
     }
     let wrong = match job(id) {
         Ok(got) => wrong_settings(options, &got),
@@ -372,10 +487,7 @@ pub fn send_held(sheet: &Path, title: &str, queue: &str, options: &[(String, Str
     if wrong.is_empty() {
         return Ok(id);
     }
-    match cancel(id) {
-        Ok(()) => Err(format!("A fila gravou outra configuração, então cancelei.\n{}", wrong.join("\n"))),
-        Err(e) => Err(format!("A fila gravou outra configuração e não consegui cancelar o trabalho {id}, que está pausado: {e}")),
-    }
+    Err(take_back(id, format!("A fila gravou outra configuração, então cancelei.\n{}", wrong.join("\n"))))
 }
 
 pub fn jobs(done: bool) -> Result<Vec<Attrs>, String> {
@@ -403,6 +515,21 @@ mod tests {
         assert!((ppd.papers[0].right - 8.5).abs() < 0.01);
         assert_eq!(ppd.default_of("ColorModel"), Some("RGB"));
         assert_eq!(ppd.options[1].2, [("Gray".into(), "Grayscale".into()), ("RGB".into(), "Color".into())]);
+    }
+
+    #[test]
+    fn filter_comparison_catches_a_small_missing_part() {
+        use crate::sheet::difference;
+        use crate::sheet::tests::{Busy, dir};
+        let d = dir("filtered");
+        let whole = Busy::default().file(&d.join("a.pdf"), 595.0, 842.0);
+        let copy = Busy::default().file(&d.join("b.pdf"), 595.0, 842.0);
+        let lost = Busy { code: false, ..Busy::default() }.file(&d.join("c.pdf"), 595.0, 842.0);
+        assert!(same_pages(&whole, &copy, &Watch::NOBODY).is_ok());
+        // The whole page ratio alone lets it through.
+        assert!(difference(&whole, &lost) < MAX_DIFFERENCE);
+        let Err(Halt::Wrong { text, mark: Some((0, _)) }) = same_pages(&whole, &lost, &Watch::NOBODY) else { panic!("not marked") };
+        assert!(text.contains("folha 1"));
     }
 
     #[test]

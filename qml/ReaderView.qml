@@ -21,13 +21,28 @@ RowLayout {
         return zoom * screenScale
     }
     function percent() { return Math.round(pageScale(current) / screenScale * 100) }
-    function setZoom(factor) {
-        const keep = current
-        zoom = Math.max(0.1, Math.min(6, pageScale(keep) / screenScale * factor))
+    // The point of the page under (x, y) stays under it.
+    function setZoom(factor, x, y) {
+        if (x === undefined) { x = list.width / 2; y = list.height / 2 }
+        const at = list.indexAt(list.contentWidth / 2, list.contentY + y)
+        const i = at >= 0 ? at : current
+        const item = list.itemAtIndex(i)
+        const old = pageScale(i), [w, h] = doc.sizes[i]
+        const down = item ? (list.contentY + y - item.y) / (h * old) : 0
+        const across = (list.contentX + x - (list.contentWidth - w * old) / 2) / (w * old)
+        zoom = Math.max(0.1, Math.min(6, old / screenScale * factor))
         mode = "free"
-        Qt.callLater(() => go(keep))
+        const now = pageScale(i)
+        list.forceLayout()
+        list.positionViewAtIndex(i, ListView.Beginning)
+        const moved = list.itemAtIndex(i)
+        if (moved) list.contentY = moved.y + down * h * now - y
+        list.contentX = Math.max(0, Math.min(list.contentWidth - list.width, (list.contentWidth - w * now) / 2 + across * w * now - x))
+        list.returnToBounds()
+        flash()
     }
-    function setMode(m) { const keep = current; mode = m; Qt.callLater(() => go(keep)) }
+    function setMode(m) { const keep = current; mode = m; Qt.callLater(() => go(keep)); flash() }
+    function flash() { badge.opacity = 1; fade.stop(); linger.restart() }
     function go(i) { list.positionViewAtIndex(Math.max(0, Math.min(count - 1, i)), ListView.Beginning); list.contentY -= 20 }
     function setHits(found) { hits = found; hit = found.length ? 0 : -1; showHit() }
     function nextHit(step) { if (hits.length) { hit = (hit + step + hits.length) % hits.length; showHit() } }
@@ -41,26 +56,29 @@ RowLayout {
     Rectangle {
         Layout.preferredWidth: 176
         Layout.fillHeight: true
-        color: "#eef1f4"
+        color: Theme.strip
         PageStrip {
             anchors.fill: parent
             doc: reader.doc
             current: reader.current
             onPicked: i => reader.go(i)
         }
-        Rectangle { anchors.right: parent.right; width: 1; height: parent.height; color: "#b4c0c9" }
+        Rectangle { anchors.right: parent.right; width: 1; height: parent.height; color: Theme.line }
     }
 
     Rectangle {
         Layout.fillWidth: true
         Layout.fillHeight: true
-        color: "#c9d2d9"
+        color: Theme.desk
+        HoverHandler { id: mouse }
         ListView {
             id: list
-            property int shown: { const i = indexAt(contentWidth / 2, contentY + height / 2); return i >= 0 ? i : shownBefore() }
-            property int last: 0
-            function shownBefore() { return Math.min(last, count - 1) }
-            onShownChanged: last = shown
+            property int shown: 0
+            // Between two pages the last one still counts.
+            function see() { const i = indexAt(contentWidth / 2, contentY + height / 2); if (i >= 0) shown = i }
+            onContentYChanged: { see(); Qt.callLater(see) }
+            onHeightChanged: Qt.callLater(see)
+            onContentHeightChanged: Qt.callLater(see)
             anchors.fill: parent
             clip: true
             spacing: 20
@@ -75,7 +93,7 @@ RowLayout {
             ScrollBar.horizontal: ScrollBar { policy: list.contentWidth > list.width + 1 ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff }
             WheelHandler {
                 acceptedModifiers: Qt.ControlModifier
-                onWheel: e => reader.setZoom(e.angleDelta.y > 0 ? 1.15 : 1 / 1.15)
+                onWheel: e => reader.setZoom(Math.pow(1.0015, e.angleDelta.y), mouse.point.position.x, mouse.point.position.y)
             }
             delegate: Item {
                 id: row
@@ -85,17 +103,24 @@ RowLayout {
                 height: paper.height
                 Rectangle {
                     id: paper
+                    objectName: "page" + row.index
                     anchors.horizontalCenter: parent.horizontalCenter
                     width: reader.doc.sizes[row.index][0] * row.k
                     height: reader.doc.sizes[row.index][1] * row.k
-                    color: "#ffffff"
+                    color: "white"
+                    // Redrawn sharp once the zoom settles; until then the old picture stretches.
+                    property int sharp: 0
+                    readonly property int wanted: Math.min(5000, Math.round(width * Screen.devicePixelRatio))
+                    onWantedChanged: if (sharp === 0) sharp = wanted; else settle.restart()
+                    Component.onCompleted: sharp = wanted
+                    Timer { id: settle; interval: 150; onTriggered: paper.sharp = paper.wanted }
                     Image {
                         anchors.fill: parent
                         asynchronous: true
                         cache: false
                         retainWhileLoading: true
                         source: "image://pdf/" + reader.doc.key + "/" + row.index + "/"
-                        sourceSize.width: Math.min(5000, Math.round(paper.width * Screen.devicePixelRatio))
+                        sourceSize.width: paper.sharp
                     }
                     Repeater {
                         model: reader.hits.map((h, i) => ({ page: h.page, box: h.box, n: i })).filter(h => h.page === row.index)
@@ -110,6 +135,19 @@ RowLayout {
                     }
                 }
             }
+        }
+        Rectangle {
+            id: badge
+            anchors { top: parent.top; topMargin: 28; horizontalCenter: parent.horizontalCenter }
+            width: Math.max(120, level.implicitWidth + 48)
+            height: level.implicitHeight + 20
+            radius: 6
+            color: "#d914222e"
+            opacity: 0
+            visible: opacity > 0
+            Text { id: level; anchors.centerIn: parent; text: reader.percent() + "%"; font { pixelSize: 30; bold: true } color: "white"; Accessible.role: Accessible.AlertMessage; Accessible.name: "Zoom " + text }
+            Timer { id: linger; interval: 900; onTriggered: fade.start() }
+            NumberAnimation { id: fade; target: badge; property: "opacity"; to: 0; duration: 300 }
         }
     }
 }

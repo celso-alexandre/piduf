@@ -1,0 +1,939 @@
+#!/usr/bin/python3 -I
+"""Starts Piduf inside a sandbox and does, outside it, the few things the sandbox forbids.
+
+The program sees no home folder, network, D-Bus or other processes. It gets each PDF as an open,
+read-only file. It talks to CUPS through a filter, and asks this script, over one socket, to show
+the open dialog, ask the printer for its state, run CUPS' page filter, or scan the printer's test page.
+Only Python's standard library and system programs are used here: no crate runs outside.
+"""
+import array, fcntl, json, os, pathlib, re, selectors, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time
+from urllib.parse import unquote
+
+HERE = pathlib.Path(__file__).resolve().parent
+UID = os.getuid()
+HOME = pathlib.Path.home()
+RUN = pathlib.Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{UID}")
+CONFIG = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config")
+CACHE = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache")
+DATA = pathlib.Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share")
+INNER_HOME = "/home/piduf"
+INNER_RUN = "/run/user/piduf"
+CUPS = "/run/cups/cups.sock"
+QUEUES = "ipp://localhost/printers/"
+BATCH = 100
+LIMIT = 200_000
+
+
+# --- messages: one JSON packet each, open files alongside
+
+def send(sock, message, files=()):
+    data = json.dumps(message).encode()
+    if len(data) > LIMIT:
+        raise ValueError("message too long")
+    extra = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", files))] if files else []
+    sock.sendmsg([data], extra, socket.MSG_NOSIGNAL)
+
+
+def receive(sock):
+    """Message and files, or None at the end. A broken packet reads as {}."""
+    data, extra, flags, _ = sock.recvmsg(LIMIT + 1, socket.CMSG_SPACE(4 * 253), socket.MSG_CMSG_CLOEXEC)
+    files = array.array("i")
+    for level, kind, body in extra:
+        if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+            files.frombytes(body[: len(body) - len(body) % 4])
+    if not data:
+        return None
+    try:
+        message = json.loads(data)
+    except ValueError:
+        message = {}
+    if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or not isinstance(message, dict):
+        message = {}
+    return message, list(files)
+
+
+def close(files):
+    for f in files:
+        os.close(f)
+
+
+# --- PDFs
+
+def to_path(text):
+    if text.startswith("file://"):
+        text = unquote(text[7:])
+    return os.path.realpath(os.path.join(os.getcwd(), text))
+
+
+def label(path):
+    return os.fsencode(path).decode(errors="replace")
+
+
+def open_pdf(path):
+    f = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+    if not stat.S_ISREG(os.fstat(f).st_mode):
+        os.close(f)
+        raise OSError("not a regular file")
+    return f
+
+
+def hand_over(sock, texts):
+    """Sends files in batches; a path without a file shows as an error in the window."""
+    paths = list(dict.fromkeys(to_path(t) for t in texts))
+    for i in range(0, max(1, len(paths)), BATCH):
+        good, files, missing = [], [], []
+        for path in paths[i:i + BATCH]:
+            try:
+                files.append(open_pdf(path))
+                good.append(label(path))
+            except (OSError, ValueError):
+                missing.append(label(path))
+        try:
+            send(sock, {"event": "files", "paths": good, "missing": missing}, files)
+        finally:
+            close(files)
+
+
+# --- CUPS: only the requests Piduf makes. Creating a queue that points at another computer, for example, is refused.
+
+OPS = {0x02, 0x04, 0x05, 0x06, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x4001, 0x4002, 0x4005}
+GET = re.compile(rb"/(printers|classes)/[^/?#%\s]{1,127}\.ppd")
+POST = re.compile(rb"/|/(printers|classes|jobs)/[^/?#%\s]{0,127}|/ipp/print")
+HEADER = re.compile(rb"([A-Za-z0-9-]+):[ \t]*([^\r\n\0]*)")
+
+
+class Refused(Exception):
+    pass
+
+
+def ipp_attributes(read):
+    """Reads the attribute part of a request, up to the document. Returns its bytes and the attribute names."""
+    out, names = bytearray(read(8)), []
+    while True:
+        tag = read(1)
+        out += tag
+        if tag[0] == 3:
+            return bytes(out), names
+        if tag[0] < 0x10:
+            continue
+        for which in range(2):
+            size = read(2)
+            body = read(struct.unpack(">H", size)[0])
+            out += size + body
+            if which == 0 and body:
+                names.append(body.lower())
+        if len(out) > 1 << 20:
+            raise Refused("attributes too long")
+
+
+class Request:
+    """One HTTP request, read strictly and written again from what was understood."""
+
+    def __init__(self, stream):
+        self.stream = stream
+
+    def line(self):
+        line = self.stream.readline(8192)
+        if not line:
+            raise EOFError
+        if not line.endswith(b"\r\n") or b"\r" in line[:-2]:
+            raise Refused("bad line")
+        return line[:-2]
+
+    def head(self):
+        parts = self.line().split(b" ")
+        if len(parts) != 3 or parts[2] != b"HTTP/1.1":
+            raise Refused("bad request line")
+        self.method, self.path, _ = parts
+        self.headers, self.size, self.chunked, self.expect = [], None, False, False
+        for _ in range(64):
+            line = self.line()
+            if not line:
+                break
+            found = HEADER.fullmatch(line)
+            if not found:
+                raise Refused("bad header")
+            name, value = found[1].lower(), found[2].strip()
+            if name == b"content-length":
+                if self.size is not None or not re.fullmatch(rb"\d{1,15}", value):
+                    raise Refused("bad length")
+                self.size = int(value)
+            elif name == b"transfer-encoding":
+                if self.chunked or value.lower() != b"chunked":
+                    raise Refused("bad encoding")
+                self.chunked = True
+            elif name == b"expect":
+                self.expect = True
+                continue
+            elif name in (b"upgrade", b"connection", b"te", b"trailer", b"content-encoding"):
+                continue
+            self.headers.append(found[1] + b": " + value)
+        else:
+            raise Refused("too many headers")
+        if self.chunked and self.size is not None:
+            raise Refused("two lengths")
+        self.left = 0 if self.chunked else self.size or 0
+        self.ended = not self.chunked and not self.left
+
+    def read_some(self, most):
+        if self.ended:
+            return b""
+        if self.chunked and not self.left:
+            size = self.line()
+            if not re.fullmatch(rb"[0-9A-Fa-f]{1,8}", size):
+                raise Refused("bad chunk")
+            self.left = int(size, 16)
+            if not self.left:
+                if self.line():
+                    raise Refused("trailer")
+                self.ended = True
+                return b""
+        data = self.stream.read(min(most, self.left))
+        if not data:
+            raise EOFError
+        self.left -= len(data)
+        if self.chunked and not self.left and self.line():
+            raise Refused("bad chunk end")
+        self.ended = not self.chunked and not self.left
+        return data
+
+    def read(self, count):
+        out = b""
+        while len(out) < count:
+            more = self.read_some(count - len(out))
+            if not more:
+                raise Refused("short request")
+            out += more
+        return out
+
+    def pass_on(self, client, server):
+        self.head()
+        first = b""
+        if self.method == b"POST" and POST.fullmatch(self.path):
+            if self.expect:
+                client.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+            first, names = ipp_attributes(self.read)
+            op = struct.unpack(">H", first[2:4])[0]
+            if op not in OPS:
+                raise Refused(f"operation {op:#x}")
+            if any(n.startswith(b"notify") or n.endswith(b"-uri") and n not in (b"printer-uri", b"job-uri") for n in names):
+                raise Refused("attribute")
+        elif self.method != b"GET" or not GET.fullmatch(self.path) or not self.ended:
+            raise Refused("address")
+        server.sendall(b"\r\n".join([self.method + b" " + self.path + b" HTTP/1.1", *self.headers, b"", b""]))
+        put = (lambda d: server.sendall(b"%x\r\n%s\r\n" % (len(d), d))) if self.chunked else server.sendall
+        if first:
+            put(first)
+        while data := self.read_some(65536):
+            put(data)
+        if self.chunked:
+            server.sendall(b"0\r\n\r\n")
+
+
+def cups_client(client, address):
+    server = socket.socket(socket.AF_UNIX)
+    try:
+        server.connect(address)
+
+        def answers():
+            try:
+                while data := server.recv(65536):
+                    client.sendall(data)
+                client.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+        threading.Thread(target=answers, daemon=True).start()
+        with client.makefile("rb") as stream:
+            while True:
+                Request(stream).pass_on(client, server)
+    except Refused as why:
+        print(f"piduf: pedido ao CUPS recusado: {why}", file=sys.stderr)
+        try:
+            client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        except OSError:
+            pass
+    except (EOFError, OSError):
+        pass
+    finally:
+        for s in (server, client):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            s.close()
+
+
+def listen(path, kind=socket.SOCK_STREAM):
+    path.unlink(missing_ok=True)
+    server = socket.socket(socket.AF_UNIX, kind)
+    server.bind(str(path))
+    os.chmod(path, 0o600)
+    server.listen(16)
+    return server
+
+
+def serve(server, handler, *more):
+    def loop():
+        while True:
+            try:
+                client, _ = server.accept()
+            except OSError:
+                return
+            threading.Thread(target=handler, args=(client, *more), daemon=True).start()
+    threading.Thread(target=loop, daemon=True).start()
+
+
+# --- the printer's own state
+
+STATE = ["printer-state", "printer-state-reasons", "printer-state-message", "printer-is-accepting-jobs"]
+QUESTION = """{
+OPERATION Get-Printer-Attributes
+GROUP operation-attributes-tag
+ATTR charset attributes-charset utf-8
+ATTR naturalLanguage attributes-natural-language en
+ATTR uri printer-uri $uri
+ATTR keyword requested-attributes %s
+%s
+}
+"""
+
+
+IPPTOOL = "/usr/bin/ipptool"
+
+
+def ipp_groups(text):
+    """ipptool may print several JSON blocks, plain text around them, or stop halfway through one."""
+    decoder, at = json.JSONDecoder(), 0
+    begin = re.compile(r"^[\[{]", re.M)
+    while start := begin.search(text, at):
+        try:
+            block, at = decoder.raw_decode(text, start.start())
+        except ValueError:
+            at = start.end()
+            continue
+        yield from (g for g in (block if isinstance(block, list) else [block]) if isinstance(g, dict))
+
+
+def ask_ipp(uri, wanted):
+    """ipptool does the connection, so a firewall rule can name it and the printer."""
+    question = QUESTION % (",".join(wanted), "\n".join(f"DISPLAY {w}" for w in wanted))
+    with tempfile.NamedTemporaryFile("w", suffix=".test", dir=RUN / "piduf") as f:
+        f.write(question)
+        f.flush()
+        done = subprocess.run([IPPTOOL, "-j", "-T", "5", uri, f.name], capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+    found = {}
+    for group in ipp_groups(done.stdout):
+        found.update({k: v for k, v in group.items() if k in wanted})
+    return found
+
+
+def plain(value):
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return ",".join(plain(v) for v in value) if isinstance(value, list) else str(value)
+
+
+def printer_state(queue):
+    """The sandbox names a queue; the address comes from CUPS, never from the sandbox."""
+    if not isinstance(queue, str) or not re.fullmatch(r"[^\s/#?%$\x00-\x1f-][^\s/#?%$\x00-\x1f]{0,126}", queue):
+        raise ValueError("queue name")
+    uri = str(ask_ipp(QUEUES + queue, ["device-uri"]).get("device-uri", ""))
+    if not re.match(r"ipps?://", uri):
+        return {}
+    found = ask_ipp(uri, STATE)
+    if "printer-state" not in found:
+        return {"silent": True}
+    states = {3: "idle", 4: "processing", 5: "stopped"}
+    return {"attrs": {k: states.get(v, plain(v)) if k == "printer-state" else plain(v) for k, v in found.items()}}
+
+
+# --- the scanner, for the printer test
+
+SCANIMAGE = "/usr/bin/scanimage"
+SCAN_BYTES = 120_000_000
+GLASS = (216.0, 300.0)
+BLOCKED = "Se ele usa a rede, o firewall deste computador pode ter bloqueado: libere o programa scanimage para o endereço do scanner."
+INSTEAD = "Você também pode escanear por outro programa e abrir a imagem aqui."
+SAID = [
+    ("busy", "O scanner está ocupado. Espere um pouco e tente de novo."),
+    ("Access to resource has been denied", "Este usuário não tem permissão para usar o scanner."),
+    ("cover is open", "A tampa do scanner está aberta."),
+    ("jammed", "O papel ficou preso no scanner."),
+    ("Operation was cancelled", "O scanner parou no meio."),
+]
+found_scanners = {}
+running_scan = {}
+
+
+class ScanFailed(OSError):
+    """Its text is for the user."""
+
+
+def scanimage(arguments, most, seconds):
+    """Runs scanimage within limits of time and size. The answer is a file in memory that nobody can change."""
+    if running_scan.get("stopped"):
+        raise ScanFailed("Parado.")
+    try:
+        run = subprocess.Popen([SCANIMAGE, *arguments], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                               env={"PATH": "/usr/bin", "HOME": str(HOME), "LC_ALL": "C"})
+    except FileNotFoundError:
+        raise ScanFailed(f"Falta o programa de scanner (pacote sane-backends). {INSTEAD}") from None
+    running_scan["process"] = run
+    out, errors, size, end = os.memfd_create("scan", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING), b"", 0, time.monotonic() + seconds
+    try:
+        with selectors.DefaultSelector() as wait:
+            for pipe in (run.stdout, run.stderr):
+                wait.register(pipe, selectors.EVENT_READ)
+            while wait.get_map():
+                ready = wait.select(max(0, end - time.monotonic()))
+                if not ready or time.monotonic() > end:
+                    raise ScanFailed(f"O scanner não respondeu. Veja se está ligado e conectado. {BLOCKED}")
+                for key, _ in ready:
+                    data = os.read(key.fd, 65536)
+                    if not data:
+                        wait.unregister(key.fileobj)
+                    elif key.fileobj is run.stderr:
+                        errors = (errors + data)[-10_000:]
+                    else:
+                        size += len(data)
+                        if size > most:
+                            raise ScanFailed("O scanner mandou uma imagem grande demais.")
+                        while data:
+                            data = data[os.write(out, data):]
+            code = run.wait(timeout=10)
+        if running_scan.get("stopped"):
+            raise ScanFailed("Parado.")
+        if code:
+            raise ScanFailed(explain_scan(errors.decode(errors="replace")))
+        running_scan["said"] = errors.decode(errors="replace")
+        fcntl.fcntl(out, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
+        return os.open(f"/proc/self/fd/{out}", os.O_RDONLY | os.O_CLOEXEC)
+    finally:
+        running_scan.pop("process", None)
+        os.close(out)
+        end_scan(run)
+        run.stdout.close()
+        run.stderr.close()
+
+
+def end_scan(run):
+    """Asked first, so that the lamp goes back to its place."""
+    if run.poll() is None:
+        run.terminate()
+        try:
+            run.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            run.kill()
+            run.wait()
+
+
+def explain_scan(errors):
+    for sign, text in SAID:
+        if sign in errors:
+            return text
+    if "open of device" in errors or "I/O" in errors:
+        return f"Não consegui falar com o scanner. Veja se está ligado e conectado. {BLOCKED}"
+    lines = [line.strip() for line in errors.splitlines() if line.strip()]
+    return "O scanner deu erro: " + ("".join(c for c in lines[-1] if c.isprintable())[:200] if lines else "sem explicação")
+
+
+def scan_text(arguments, seconds):
+    with open(scanimage(arguments, 200_000, seconds), "rb") as f:
+        return f.read().decode(errors="replace")
+
+
+def find_scanners():
+    """Cameras also answer to SANE. Nobody asked Piduf to look at the room."""
+    found = {}
+    for line in scan_text(["-f", "%d\t%t\t%v %m%n"], 90).splitlines():
+        parts = line.split("\t")
+        if len(parts) != 3 or not re.fullmatch(r"[\x21-\x7e][\x20-\x7e]{0,199}", parts[0]):
+            continue
+        name, kind, label = parts
+        if not name.startswith("v4l:") and not re.search("camera|grabber|virtual", kind, re.I):
+            found[name] = "".join(c for c in label.replace("_", " ") if c.isprintable()).strip()[:100] or name
+    found_scanners.clear()
+    found_scanners.update(list(found.items())[:20])
+    if not found:
+        raise ScanFailed(f"Não achei nenhum scanner. Veja se está ligado e conectado. {BLOCKED} {INSTEAD}")
+    return {"scanners": [{"name": n, "label": l} for n, l in found_scanners.items()]}
+
+
+def scan_choices(about, option):
+    """'    --mode Gray|Color [Gray]' gives ['Gray', 'Color']."""
+    for line in about.splitlines():
+        if line.lstrip().startswith(option + " ") and "[inactive]" not in line:
+            return [c.strip() for c in line.lstrip()[len(option):].rsplit(" [", 1)[0].split("|")]
+    return []
+
+
+def scan_arguments(about):
+    """Grey, 300 dpi and the whole glass, in the words of this scanner. Nothing here comes from the sandbox."""
+    out = ["--format=pnm"]
+    modes = scan_choices(about, "--mode")
+    grey = [m for m in modes if m.lower() in ("gray", "grey", "grayscale", "true gray")] or [m for m in modes if "color" in m.lower()]
+    out += [f"--mode={grey[0]}"] if grey else []
+    out += [f"--source={s}" for s in scan_choices(about, "--source") if "flatbed" in s.lower()][:1]
+    # Under 150 dpi the marks cannot be read.
+    offered = scan_choices(about, "--resolution")
+    if len(offered) == 1 and (span := re.match(r"([\d.]+)\.\.([\d.]+)", offered[0])):
+        dpi = max(float(span[1]), min(300.0, float(span[2])))
+    else:
+        numbers = [float(n[0]) for n in (re.match(r"\d+(\.\d+)?", o) for o in offered) if n]
+        dpi = min(numbers, key=lambda n: abs(n - 300), default=0)
+    if not 150 <= dpi <= 600:
+        raise ScanFailed(f"Este scanner não oferece uma resolução que sirva (300 dpi). {INSTEAD}")
+    out.append(f"--resolution={dpi:g}")
+    sides = [re.match(r"[\d.]+\.\.([\d.]+)mm", (scan_choices(about, side) or [""])[0]) for side in ("-x", "-y")]
+    if all(sides):
+        for side, most, span in zip("xy", GLASS, sides):
+            out += ["-l" if side == "x" else "-t", "0", "-" + side, f"{min(most, float(span[1])):g}"]
+    return out, dpi
+
+
+def scan(name):
+    """Only a scanner from the last search, and only after a yes: the window cannot prove that somebody clicked."""
+    if not isinstance(name, str) or name not in found_scanners:
+        raise ScanFailed("Este scanner não está na lista. Procure de novo.")
+    if not confirm(f"Escanear agora com {found_scanners[name]}?\n\nDeixe a tampa fechada até terminar."):
+        return {"refused": True}, []
+    device = f"--device-name={name}"
+    arguments, dpi = scan_arguments(scan_text([device, "-A"], 60))
+    image = scanimage([device, *arguments], SCAN_BYTES, 180)
+    # The whole measurement rests on this number.
+    if rounded := re.search(r"rounded value of resolution from \S+ to ([\d.]+)", running_scan["said"]):
+        dpi = float(rounded[1])
+    if not os.fstat(image).st_size:
+        os.close(image)
+        raise ScanFailed("O scanner não mandou nenhuma imagem.")
+    return {"dpi": dpi}, [image]
+
+
+# --- sandboxes
+
+DENIED = {  # x86_64
+    1: [101, 310, 311, 165, 166, 155, 161, 272, 308, 321, 298, 323, 248, 249, 250, 175, 176, 313, 246, 320, 303, 304,
+        425, 426, 427, 428, 429, 430, 431, 432, 433, 442, 438, 447, 135, 163, 167, 168, 169, 170, 171, 172, 173, 103, 139, 153, 164, 227, 305,
+        # these change a file even when it was opened read-only
+        91, 268, 452, 93, 260, 188, 189, 190, 197, 198, 199, 463, 466, 469, 280, 235, 261],
+    38: [435],
+}
+
+
+def seccomp():
+    """Exec stays allowed here because bwrap needs one to start the program. Piduf blocks it as its first act."""
+    LOAD, EQ, GE, SET, RET, ALLOW, ERR = 0x20, 0x15, 0x35, 0x45, 0x06, 0x7FFF0000, 0x50000
+    code = [(LOAD, 0, 0, 4), (EQ, 1, 0, 0xC000003E), (RET, 0, 0, 0x80000000), (LOAD, 0, 0, 0), (GE, 0, 1, 0x40000000), (RET, 0, 0, ERR | 1)]
+    for errno, calls in DENIED.items():
+        for nr in calls:
+            code += [(EQ, 0, 1, nr), (RET, 0, 0, ERR | errno)]
+    code += [(EQ, 0, 4, 56), (LOAD, 0, 0, 16), (SET, 0, 1, 0x7E020000), (RET, 0, 0, ERR | 1), (RET, 0, 0, ALLOW)]  # clone: no new namespaces
+    code += [(EQ, 0, 4, 41), (LOAD, 0, 0, 16), (EQ, 1, 0, socket.AF_UNIX), (RET, 0, 0, ERR | 97), (RET, 0, 0, ALLOW)]  # socket: local only
+    code += [(EQ, 0, 6, 16), (LOAD, 0, 0, 24), (EQ, 3, 0, 0x5412), (EQ, 2, 0, 0x541C), (EQ, 1, 0, 0x40086602), (EQ, 0, 1, 0x401C5820), (RET, 0, 0, ERR | 1)]  # ioctl
+    code += [(RET, 0, 0, ALLOW)]
+    return b"".join(struct.pack("<HBBI", *step) for step in code)
+
+
+def as_file(data):
+    f = os.memfd_create("piduf", os.MFD_CLOEXEC)
+    os.write(f, data)
+    os.lseek(f, 0, os.SEEK_SET)
+    return f
+
+
+def base(files, *folders):
+    """Arguments common to both sandboxes. The files it opens are added to `files`."""
+    import pwd
+    user = pwd.getpwuid(UID).pw_name
+    files += [as_file(f"{user}:x:{UID}:{os.getgid()}::{INNER_HOME}:/sbin/nologin\n".encode()), as_file(seccomp())]
+    out = ["/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--clearenv", "--hostname", "piduf"]
+    out += ["--seccomp", str(files[-1]), "--ro-bind-data", str(files[-2]), "/etc/passwd"]
+    for path in ["/usr/share", "/usr/lib64", *folders]:
+        out += ["--ro-bind", path, path]
+    for path in ["/usr/lib/locale", "/usr/lib/fontconfig", "/etc/fonts", "/etc/ld.so.cache", "/etc/localtime", "/etc/crypto-policies", "/etc/drirc"]:
+        out += ["--ro-bind-try", path, path]
+    out += ["--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--size", str(1 << 30), "--tmpfs", "/tmp"]
+    for name in ["LANG", "LANGUAGE", "LC_ALL", "LC_MESSAGES", "TZ"]:
+        if name in os.environ:
+            out += ["--setenv", name, os.environ[name]]
+    return out + ["--setenv", "USER", user, "--setenv", "TMPDIR", "/tmp"]
+
+
+filters = set()
+
+
+def cupsfilter(arguments, options, given, out, limit):
+    """CUPS' filters, in a second sandbox: no network, and no files but the given ones, as /tmp/0, /tmp/1..."""
+    files = list(given)
+    command = base(files, "/usr/bin", "/usr/lib/cups", "/etc/cups") + ["--ro-bind-try", "/etc/alternatives", "/etc/alternatives", "--proc", "/proc"]
+    command += ["--symlink", "usr/bin", "/bin", "--symlink", "usr/bin", "/sbin", "--symlink", "bin", "/usr/sbin", "--symlink", "usr/lib", "/lib"]
+    for i, f in enumerate(given):
+        command += ["--ro-bind-data", str(f), f"/tmp/{i}"]
+    command += ["--setenv", "PATH", "/usr/bin", "--setenv", "HOME", "/tmp", "--", "/usr/sbin/cupsfilter", *arguments]
+    for key, value in options:
+        if not re.fullmatch(r"[A-Za-z][\w.-]*", key) or "\0" in value:
+            raise ValueError("option")
+        command += ["-o", f"{key}={value}"]
+    try:
+        run = subprocess.Popen(command + ["/tmp/0"], pass_fds=files, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.PIPE)
+    finally:
+        close(files[len(given):])
+    filters.add(run)
+    try:
+        said, errors = run.communicate(timeout=limit)
+    finally:
+        filters.discard(run)
+        run.kill()
+    if run.returncode > 0:
+        print(errors.decode(errors="replace")[-2000:], file=sys.stderr)
+    return run.returncode == 0, said
+
+
+def plain_files(files):
+    if not all(stat.S_ISREG(os.fstat(f).st_mode) for f in files):
+        raise ValueError("not a file")
+
+
+def rehearse(options, sheet, ppd, out):
+    """CUPS' page filter. Half an hour is for books of photos; the window can stop it before."""
+    plain_files([sheet, ppd, out])
+    good, _ = cupsfilter(["-p", "/tmp/1", "-i", "application/pdf", "-m", "application/vnd.cups-pdf"], options, [sheet, ppd], out, 1800)
+    return {"ok": good}
+
+
+def list_filters(options, kind, ppd):
+    """Which filters the queue would run on page images. Runs none: the file it wants to see is the PPD itself."""
+    if kind not in ("image/urf", "image/pwg-raster"):
+        raise ValueError("kind")
+    plain_files([ppd])
+    good, said = cupsfilter(["--list-filters", "-e", "-m", "printer/piduf", "-i", kind, "-p", "/tmp/0"], options, [ppd], subprocess.PIPE, 30)
+    return {"ok": good, "filters": said.decode(errors="replace")[:2000]}
+
+
+def wayland():
+    """A Wayland socket marked as sandboxed: the desktop then refuses screen capture, fake input and clipboard spying."""
+    name = os.environ.get("WAYLAND_DISPLAY")
+    if not name:
+        return None
+    real = RUN / name
+
+    def text(s):
+        raw = s.encode() + b"\0"
+        return struct.pack("<I", len(raw)) + raw + b"\0" * (-len(raw) % 4)
+
+    def call(target, op, body=b"", files=()):
+        extra = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", files))] if files else []
+        sock.sendmsg([struct.pack("<II", target, (8 + len(body)) << 16 | op) + body], extra)
+
+    def events(until):
+        call(1, 0, struct.pack("<I", until))
+        got = b""
+        while True:
+            more = sock.recv(65536)
+            if not more:
+                raise OSError("Wayland closed")
+            got += more
+            while len(got) >= 8 and len(got) >= (size := struct.unpack_from("<I", got, 4)[0] >> 16) >= 8:
+                target, op = struct.unpack_from("<I", got)[0], struct.unpack_from("<I", got, 4)[0] & 0xFFFF
+                body, got = got[8:size], got[size:]
+                if target == until:
+                    return
+                if (target, op) == (1, 0):
+                    raise OSError("Wayland refused")
+                yield target, op, body
+
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(5)
+        sock.connect(str(real))
+        call(1, 1, struct.pack("<I", 2))
+        manager = None
+        for target, op, body in events(3):
+            if (target, op) == (2, 0):
+                number, size = struct.unpack_from("<II", body)
+                if body[8:8 + size - 1] == b"wp_security_context_manager_v1":
+                    manager = number
+        if manager is None:
+            print("piduf: esta área de trabalho não marca janelas isoladas", file=sys.stderr)
+            return real
+        path = RUN / "piduf" / "wayland.sock"
+        server = listen(path)
+        held, wayland.alive = os.pipe()
+        call(2, 0, struct.pack("<I", manager) + text("wp_security_context_manager_v1") + struct.pack("<II", 1, 4))
+        call(4, 1, struct.pack("<I", 5), [server.fileno(), held])
+        call(5, 1, text("piduf"))
+        call(5, 2, text("piduf"))
+        call(5, 3, text(str(os.getpid())))
+        call(5, 4)
+        for _ in events(6):
+            pass
+        server.close()
+        os.close(held)
+        return path
+
+
+def program(app, arguments, channel, display):
+    files = []
+    command = base(files)
+    for folder in (CONFIG / "piduf", CACHE / "piduf"):
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    command += ["--bind", str(CONFIG / "piduf"), f"{INNER_HOME}/.config/piduf", "--bind", str(CACHE / "piduf"), f"{INNER_HOME}/.cache/piduf"]
+    for outer, inner in [(DATA / "fonts", ".local/share/fonts"), (HOME / ".fonts", ".fonts"), (CONFIG / "fontconfig", ".config/fontconfig"), (CACHE / "fontconfig", ".cache/fontconfig")]:
+        command += ["--ro-bind-try", str(outer), f"{INNER_HOME}/{inner}"]
+    # Fontconfig complains without a place to write; what the user already has cached is still read.
+    files.append(as_file(b'<?xml version="1.0"?><fontconfig><include>/etc/fonts/fonts.conf</include><cachedir>/tmp/fontconfig</cachedir></fontconfig>'))
+    command += ["--ro-bind-data", str(files[-1]), "/run/fonts.conf", "--setenv", "FONTCONFIG_FILE", "/run/fonts.conf"]
+    command += ["--dir", INNER_RUN, "--ro-bind", str(RUN / "piduf/cups.sock"), "/run/cups/cups.sock", "--ro-bind", str(app), "/app/piduf"]
+    if display:
+        command += ["--ro-bind", str(display), f"{INNER_RUN}/wayland-0", "--setenv", "WAYLAND_DISPLAY", "wayland-0", "--setenv", "QT_QPA_PLATFORM", "wayland"]
+        for path in ["/dev/dri", *map(str, pathlib.Path("/dev").glob("nvidia*"))]:
+            command += ["--dev-bind-try", path, path]
+        command += ["--ro-bind-try", "/sys/dev/char", "/sys/dev/char", "--ro-bind-try", "/sys/devices", "/sys/devices"]
+    else:
+        command += ["--setenv", "QT_QPA_PLATFORM", "offscreen", "--setenv", "QT_QUICK_BACKEND", "software"]
+    for name in ["QT_SCALE_FACTOR", "XCURSOR_SIZE", "XCURSOR_THEME", "PIDUF_SHOT", "PIDUF_VIEW"]:
+        if name in os.environ:
+            command += ["--setenv", name, os.environ[name]]
+    command += ["--setenv", "HOME", INNER_HOME, "--setenv", "XDG_RUNTIME_DIR", INNER_RUN, "--setenv", "PIDUF_GUARD", str(channel.fileno()), "--setenv", "MESA_SHADER_CACHE_DIR", f"{INNER_HOME}/.cache/piduf", "--chdir", "/", "--remount-ro", "/"]
+    try:
+        return subprocess.Popen(command + ["--", "/app/piduf", *arguments], pass_fds=[*files, channel.fileno()], stdin=subprocess.DEVNULL)
+    finally:
+        close(files)
+
+
+# --- what the window asks for
+
+def dialog(*choices):
+    for command in choices:
+        if shutil.which(command[0], path="/usr/bin"):
+            return subprocess.run(["/usr/bin/" + command[0], *command[1:]], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    raise OSError("Não achei o programa que mostra a janela de arquivos (kdialog ou zenity).")
+
+
+def pick():
+    done = dialog(["kdialog", "--title", "Abrir PDF", "--multiple", "--separate-output", "--getopenfilename", ":piduf", "PDF (*.pdf *.PDF)"],
+                  ["zenity", "--file-selection", "--multiple", "--separator=\n", "--title=Abrir PDF", "--file-filter=PDF | *.pdf *.PDF"])
+    return [p for p in done.stdout.split("\n") if p]
+
+
+def pick_image():
+    """An image scanned by another program, read-only like the PDFs."""
+    done = dialog(["kdialog", "--title", "Abrir imagem escaneada", "--getopenfilename", ":piduf", "PDF, PNG ou JPEG (*.pdf *.PDF *.png *.PNG *.jpg *.JPG *.jpeg *.JPEG)"],
+                  ["zenity", "--file-selection", "--title=Abrir imagem escaneada", "--file-filter=PDF, PNG ou JPEG | *.pdf *.PDF *.png *.PNG *.jpg *.JPG *.jpeg *.JPEG"])
+    path = done.stdout.split("\n")[0]
+    return [open_pdf(path)] if done.returncode == 0 and path else []
+
+
+def confirm(question):
+    escaped = question.replace("&", "&amp;").replace("<", "&lt;").replace("\n", "<br>")
+    return dialog(["kdialog", "--title", "Piduf", "--yesno", escaped], ["zenity", "--question", "--title=Piduf", "--no-markup", "--text=" + question]).returncode == 0
+
+
+def dropped(key, urls):
+    """A real drop from the file manager carries a key only the desktop can turn into files. Without one, ask the user."""
+    if isinstance(key, str) and re.fullmatch(r"[\x21-\x7e]{1,200}", key):
+        done = subprocess.run(["/usr/bin/busctl", "--user", "--json=short", "call", "org.freedesktop.portal.Documents", "/org/freedesktop/portal/documents",
+                               "org.freedesktop.portal.FileTransfer", "RetrieveFiles", "sa{sv}", "--", key, "0"], capture_output=True, text=True, timeout=10)
+        if done.returncode == 0:
+            return json.loads(done.stdout)["data"][0]
+    paths = [to_path(u) for u in urls if isinstance(u, str) and u.startswith(("file://", "/"))][:20]
+    if not paths:
+        return []
+    shown = "\n".join("".join(c if c.isprintable() else "?" for c in p) for p in paths)
+    return paths if confirm(f"Abrir no Piduf?\n\n{shown}") else []
+
+
+def printer_settings():
+    for command in (["systemsettings", "kcm_printer_manager"], ["system-config-printer"]):
+        if shutil.which(command[0], path="/usr/bin"):
+            subprocess.Popen(["/usr/bin/" + command[0], *command[1:]], stdin=subprocess.DEVNULL, start_new_session=True)
+            return
+    raise OSError("Não achei as configurações de impressora deste computador.")
+
+
+def answer(sock, message, files, busy):
+    do, reply, given = message.get("do"), {}, []
+    try:
+        if do in ("pick", "drop"):
+            # one dialog at a time, however many are asked for
+            if busy.acquire(blocking=False):
+                try:
+                    urls = message.get("urls")
+                    paths = pick() if do == "pick" else dropped(message.get("key"), urls if isinstance(urls, list) else [])
+                finally:
+                    busy.release()
+                if paths:
+                    hand_over(sock, paths)
+        elif do == "settings":
+            if busy.acquire(blocking=False):
+                try:
+                    printer_settings()
+                    time.sleep(2)
+                finally:
+                    busy.release()
+        elif do in ("scanners", "scan", "image") and not files and set(message) == {"do", "id"} | ({"scanner"} if do == "scan" else set()):
+            if not busy.acquire(blocking=False):
+                raise ScanFailed("Já há outra janela do Piduf aberta. Responda a ela antes.")
+            try:
+                running_scan.clear()
+                if do == "scanners":
+                    reply = find_scanners()
+                elif do == "scan":
+                    reply, given = scan(message["scanner"])
+                else:
+                    given = pick_image()
+            finally:
+                busy.release()
+        elif do == "unscan":
+            running_scan["stopped"] = True
+            if run := running_scan.get("process"):
+                run.terminate()
+        elif do == "halt":
+            for run in list(filters):
+                run.kill()
+        elif do == "printer":
+            reply = printer_state(message.get("queue"))
+        elif do == "rehearse" and len(files) == 3:
+            reply = rehearse([(str(k), str(v)) for k, v in message.get("options", [])], *files)
+        elif do == "filters" and len(files) == 1:
+            reply = list_filters([(str(k), str(v)) for k, v in message.get("options", [])], message.get("kind"), files[0])
+        else:
+            reply = {"error": "pedido desconhecido"}
+    except Exception as e:
+        print(f"piduf: {do}: {e!r}", file=sys.stderr)
+        reply = {"error": str(e) if isinstance(e, OSError) else "não consegui fazer isso"}
+    finally:
+        close(files)
+    try:
+        if "id" in message:
+            send(sock, {**reply, "id": message["id"]}, given)
+        elif "error" in reply:
+            send(sock, {"event": "notice", "text": reply["error"]})
+    except OSError:
+        pass
+    finally:
+        close(given)
+
+
+def wish(name):
+    """One of the desktop's appearance settings, or None."""
+    try:
+        done = subprocess.run(["/usr/bin/busctl", "--user", "--json=short", "call", "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                               "org.freedesktop.portal.Settings", "ReadOne", "ss", "org.freedesktop.appearance", name], capture_output=True, text=True, timeout=5)
+        return json.loads(done.stdout)["data"][0]["data"]
+    except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError):
+        return None
+
+
+def follow_look(sock, watchers):
+    """Dark theme and less motion, asked again when the desktop says that something changed."""
+    shown = None
+
+    def ask():
+        nonlocal shown
+        wishes = {"dark": wish("color-scheme") == 1, "calm": wish("reduced-motion") == 1}
+        if wishes != shown:
+            shown = wishes
+            send(sock, {"event": "look", **wishes})
+    try:
+        ask()
+        watch = subprocess.Popen(["/usr/bin/gdbus", "monitor", "--session", "--dest", "org.freedesktop.portal.Desktop", "--object-path", "/org/freedesktop/portal/desktop"],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        watchers.append(watch)
+        for line in watch.stdout:
+            if "SettingChanged" not in line or "org.freedesktop.appearance" in line:
+                ask()
+    except OSError as e:
+        print(f"piduf: tema: {e}", file=sys.stderr)
+
+
+def sweep():
+    """Sheets and page images are copies of the user's documents: none stays when the window is gone, however it ended."""
+    for pattern in ("sheet*", "work-*", "conferir-*"):
+        for left in (CACHE / "piduf").glob(pattern):
+            if left.is_dir() and not left.is_symlink():
+                shutil.rmtree(left, ignore_errors=True)
+            else:
+                left.unlink(missing_ok=True)
+
+
+def visitor(client, sock):
+    """Another start of Piduf by the same user: its files become tabs here."""
+    with client:
+        got = receive(client)
+        if got:
+            message, files = got
+            try:
+                paths = message.get("paths", [])
+                if len(paths) == len(files):
+                    send(sock, {"event": "files", "paths": paths, "missing": message.get("missing", [])}, files)
+            finally:
+                close(files)
+
+
+def main():
+    arguments = sys.argv[1:]
+    app = HERE.parent / "lib/piduf/piduf"
+    if arguments[:1] == ["--app"]:
+        app, arguments = pathlib.Path(arguments[1]).resolve(), arguments[2:]
+    if os.uname().machine != "x86_64":
+        sys.exit("piduf: o isolamento só foi feito para x86_64")
+    checking = arguments == ["--conferir"]
+    (RUN / "piduf").mkdir(mode=0o700, exist_ok=True)
+    # Clean-up of an older run and the choice of who opens the window happen one start at a time.
+    gate = os.open(RUN / "piduf/lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    fcntl.flock(gate, fcntl.LOCK_EX)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as other:
+        try:
+            other.connect(str(RUN / "piduf/open.sock"))
+        except OSError:
+            pass
+        else:
+            if checking:
+                sys.exit("Feche o Piduf antes de conferir.")
+            for i in range(0, max(1, len(arguments)), BATCH):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as one:
+                    one.connect(str(RUN / "piduf/open.sock"))
+                    hand_over(one, arguments[i:i + BATCH])
+            return 0
+    sweep()
+    ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    door = listen(RUN / "piduf/open.sock", socket.SOCK_SEQPACKET)
+    serve(listen(RUN / "piduf/cups.sock"), cups_client, CUPS)
+    try:
+        child = program(app, arguments if checking else [], theirs, wayland())
+    except OSError as e:
+        (RUN / "piduf/open.sock").unlink()
+        sys.exit(f"piduf: não consegui abrir: {e}")
+    theirs.close()
+    if not checking:
+        hand_over(ours, arguments)
+    serve(door, visitor, ours)
+    fcntl.flock(gate, fcntl.LOCK_UN)
+    watchers = []
+    threading.Thread(target=follow_look, args=(ours, watchers), daemon=True).start()
+    for name in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(name, lambda *_: child.terminate())
+    busy = threading.Lock()
+    slots = threading.BoundedSemaphore(8)
+
+    def work(message, files):
+        with slots:
+            answer(ours, message, files, busy)
+    try:
+        while got := receive(ours):
+            threading.Thread(target=work, args=got, daemon=True).start()
+    except OSError:
+        pass
+    code = child.wait()
+    if run := running_scan.get("process"):
+        end_scan(run)
+    for watch in watchers:
+        watch.terminate()
+    sweep()
+    for name in ("open.sock", "cups.sock", "wayland.sock"):
+        (RUN / "piduf" / name).unlink(missing_ok=True)
+    return code if code >= 0 else 128 - code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

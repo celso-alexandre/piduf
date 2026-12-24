@@ -1,0 +1,9 @@
+#!/usr/bin/python3 -I
+"""The real ipptool, answering as it does on some computers: more JSON blocks, plain text, and a block cut short."""
+import subprocess, sys
+
+done = subprocess.run(["/usr/bin/ipptool", *sys.argv[1:]], stdout=subprocess.PIPE, text=True)
+print('ipptool: some words first\n[\n{\n"attributes-charset": "utf-8"\n}\n] and after')
+print(done.stdout.rstrip())
+print('{\n"status-code": "successful-ok"\n}\n1 test, 100%\n[\n{\n"printer-state": 5,\n"printer-state-reasons": "med')
+sys.exit(done.returncode)

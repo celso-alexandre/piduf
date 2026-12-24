@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# Everything that runs crate code runs here, in a throwaway container without network. Never run cargo on the host.
+#
+#   ./dev build | test | shell     offline
+#   ./dev ui                       screen tests, plus a picture of each screen in target/shots (offline)
+#   ./dev screen NAME PDF [SCALE]  one screen test, such as: ./dev screen print many
+#   ./dev shot PDF VIEW...         pictures of these views in target/shots, such as: ./dev shot sample test-start test-ok
+#   ./dev sandbox                  tries to escape from the installed program's sandbox, with decoys
+#   ./dev scan                     CVEs, yanked, age, licences, sources, checksums, build scripts, Fedora, secrets
+#   ./dev limits                   checks what crate code can reach in the container
+#   ./dev check                    scan, limits, test, ui, sandbox
+#   ./dev release                  check, then .dev/release: the only thing install.sh accepts
+#   ./dev gate-test                proves that a bad crate, stale data or a missing tool blocks a release
+#   ./dev review [--accept]        lists new build scripts and proc macros; --accept after reading them
+#   ./dev add NAME@VERSION         adds or updates a crate, then scans; undone if anything fails (network)
+#   ./dev update                   downloads advisories, crate index and locked crates (network, runs no crate code)
+set -euo pipefail
+cd "$(dirname "$(realpath "$0")")"
+here=$PWD
+data=${PIDUF_DEV_DATA:-${XDG_CACHE_HOME:-$HOME/.cache}/piduf-dev}
+cpus=${PIDUF_CPUS:-6}
+max_days=7
+fail() { echo "dev: $*" >&2; exit 1; }
+
+rust=$(awk '$1 == "rust" { print $2 }' .tool-versions)
+kit=${ASDF_DATA_DIR:-$HOME/.asdf}/installs/rust/$rust
+[ -d "$kit" ] || kit=$(asdf where rust "$rust" 2>/dev/null) || kit=${RUSTUP_HOME:-$HOME/.rustup}
+tools=$kit/toolchains/$rust-x86_64-unknown-linux-gnu
+[ -x "$tools/bin/cargo" ] || fail "Rust $rust not found in $kit"
+
+# The container is the host's read-only /usr (compiler, Qt, Poppler, CUPS) on an empty root: nothing to
+# download, and the same libraries the program will use. The Containerfile is the alternative.
+root=$data/root
+mkdir -p "$root"/{etc,proc,sys,dev,tmp,usr,src,run,rust,crates} "$data/cargo/registry" target .dev
+[ ! -L target ] && [ ! -L .dev ] || fail "target and .dev must be real folders"
+for l in bin lib lib64 sbin; do ln -sfn "usr/$l" "$root/$l"; done
+
+# Crates and index: ours from ./dev update first, then what cargo already keeps here. Read-only, and checked against Cargo.lock.
+seeds=() n=0
+for c in "$data/cargo" "$kit" "${CARGO_HOME:-$HOME/.cargo}"; do
+  for d in "$c"/registry/cache/index.crates.io-*; do [ -d "$d" ] && seeds+=(-v "$d:/crates/$((n++)):ro"); done
+done
+index=()
+for c in "$data/cargo" "$kit" "${CARGO_HOME:-$HOME/.cargo}"; do
+  [ -d "$c/registry/index" ] && [ -n "$(ls -A "$c/registry/index")" ] && { index=(-v "$c/registry/index:/index:ro"); break; }
+done
+newest=() best=0
+for c in "$data/cargo" "$kit" "${CARGO_HOME:-$HOME/.cargo}"; do
+  for d in "$c"/advisory-dbs/advisory-db-*; do
+    [ -d "$d/.git" ] || continue
+    t=$(git -C "$d" log -1 --format=%ct 2>/dev/null || echo 0)
+    if [ "$t" -gt "$best" ]; then best=$t; newest=(-v "$c/advisory-dbs:/advisories:ro"); fi
+  done
+done
+
+common=(--rm --rootfs --read-only --cap-drop=all --security-opt=no-new-privileges --security-opt=label=disable --userns=keep-id
+  --cpus="$cpus" --memory=8g --pids-limit=2048 --log-driver=none --tmpfs /tmp:rw,exec,mode=1777,size=6g
+  -v /usr:/usr:ro --tmpfs /usr/local:ro,size=4k,notmpcopyup -v /etc/ld.so.cache:/etc/ld.so.cache:ro -v /etc/alternatives:/etc/alternatives:ro -v /etc/fonts:/etc/fonts:ro
+  -v "$tools:/rust:ro" -w /src -e PATH=/rust/bin:/usr/bin -e HOME=/tmp/home -e CARGO_HOME=/tmp/cargo -e CARGO_BUILD_JOBS="$cpus" -e CARGO_TERM_COLOR=never)
+
+offline() { # [podman options --] command
+  local more=(); while [ "$1" != -- ]; do more+=("$1"); shift; done; shift
+  # Only target/ can be written, and .git and .dev are not even visible.
+  local hide=(); for d in .git .dev; do [ -d $d ] && hide+=(--tmpfs "/src/$d:ro,size=4k,notmpcopyup"); done
+  nice podman run "${common[@]}" --network=none "${seeds[@]}" "${index[@]}" "${newest[@]}" -v "$here:/src:ro" "${hide[@]}" -v "$here/target:/src/target" \
+    -e QT_QPA_PLATFORM=offscreen -e QT_QUICK_BACKEND=software -e XDG_RUNTIME_DIR=/tmp/run "${more[@]}" "$root" bash /src/scripts/inside.sh "$@"
+}
+online() { # command; gets a copy of the manifests and our cargo folder, and runs no crate code
+  local work; work=$(mktemp -d "$data/net.XXXX"); mkdir "$work/src"
+  mkdir -p "$data/cargo/advisory-dbs"
+  cp Cargo.toml Cargo.lock deny.toml "$work"; echo 'fn main() {}' > "$work/src/main.rs"
+  if nice podman run "${common[@]}" --network="${PIDUF_NET:-pasta}" -v /etc/pki:/etc/pki:ro -v /etc/crypto-policies:/etc/crypto-policies:ro \
+      -v "$data/cargo:/cargo" -v "$data/cargo/advisory-dbs:/tmp/advisories" -e CARGO_HOME=/cargo -v "$work:/src" "$root" "$@"; then
+    cp "$work/Cargo.toml" "$work/Cargo.lock" .; rm -rf "$work"
+  else rm -rf "$work"; return 1; fi
+}
+
+refresh() { # the index is downloaded whole again, so that its files' dates mean something
+  local index=$data/cargo/registry/index
+  rm -rf "$index.old"; [ ! -d "$index" ] || mv "$index" "$index.old"
+  if online bash -c 'cargo update --dry-run --quiet && cargo fetch --locked && cargo deny fetch db'; then rm -rf "$index.old"
+  else rm -rf "$index"; [ ! -d "$index.old" ] || mv "$index.old" "$index"; return 1; fi
+}
+review() { offline -- python3 -I scripts/scan.py --review "$@"; }
+scan_crates() { offline "$@" -- python3 -I scripts/scan.py --max-days $max_days; }
+scan() {
+  local bad=0
+  scan_crates || bad=1
+  scripts/system.sh $max_days || bad=1
+  python3 -I scripts/secrets.py || bad=1
+  [ $bad = 0 ] && echo "scan: PASSED" || { echo "scan: FAILED" >&2; return 1; }
+}
+build() { offline -- cargo build --locked --offline --quiet "$@"; }
+sandbox() {
+  offline -- bash -c 'cargo build --locked --offline --quiet && rustc --edition 2024 -O -o target/probe tests/sandbox/probe.rs'
+  python3 -I tests/sandbox/run.py target/debug/piduf target/probe
+}
+ui() { offline -- bash -c 'mkdir -p target/shots; [ -f target/shots/sample.pdf ] || python3 -I tests/sandbox/page.py target/shots/sample.pdf 4; sh ./check.sh'; }
+tests() { offline -- cargo test --locked --offline --quiet; }
+limits() { offline -- bash scripts/limits.sh; }
+check() { scan; limits; tests; ui; sandbox; }
+
+cmd=${1:-help}; shift || true
+case $cmd in
+  build) build "$@" ;;
+  test) offline -- cargo test --locked --offline "$@" ;;
+  shell) offline -it -- bash ;;
+  ui) ui ;;
+  screen) offline -- bash -c 'mkdir -p target/shots && cargo build --locked --offline --quiet && python3 -I tests/ui/make.py target/shots && python3 -I tests/ui/run.py target/shots target/debug/piduf test "$1" "${3:-1}" "$2"' - "$@" ;;
+  shot) offline -- bash -c 'mkdir -p target/shots && cargo build --locked --offline --quiet && python3 -I tests/ui/make.py target/shots && pdf=$1 && shift && printf "%s\n" "$@" | xargs -P 4 -I@ python3 -I tests/ui/run.py target/shots target/debug/piduf shot @ 1 "$pdf"' - "$@" ;;
+  sandbox) sandbox ;;
+  limits) limits ;;
+  scan) scan ;;
+  check) check ;;
+  gate-test) offline -- python3 -I tests/gate/run.py inside; python3 -I tests/gate/run.py ;;
+  review)
+    if [ "${1:-}" != --accept ]; then review; [ ! -s .dev/unread ] || cat .dev/unread
+    else { review --accept; cat .dev/waiting 2>/dev/null; } | sed -n 's/^ACCEPT //p' | sort -u >> scripts/reviewed.txt; rm -f .dev/unread .dev/waiting; echo "dev: accepted; see scripts/reviewed.txt"; fi ;;
+  update)
+    refresh || fail "update failed, the old data stays. The README names the hosts the firewall must allow." ;;
+  add)
+    [[ ${1:-} =~ ^[A-Za-z0-9_-]+@[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+-]*$ ]] || fail "use ./dev add NAME@1.2.3 [--build] [--features a,b]"
+    crate=${1/@/@=}; shift
+    cp Cargo.toml Cargo.lock .dev/
+    if online cargo add "$crate" "$@" && refresh && scan_crates; then echo "dev: added $crate"
+    else
+      # Kept for reading, because the crate itself is taken out again.
+      review > .dev/unread 2>/dev/null || true; review --accept > .dev/waiting 2>/dev/null || true
+      mv .dev/Cargo.toml .dev/Cargo.lock .
+      fail "UNDONE: $crate did not pass. If only build code was not read yet: ./dev review, then ./dev review --accept, then add it again."
+    fi ;;
+  release)
+    rm -rf .dev/release
+    check
+    offline -- bash -c 'rm -f target/release/piduf && cargo build --release --locked --offline --quiet'
+    # A build script could leave a link here; only a plain file goes out.
+    [ -f target/release/piduf ] && [ ! -L target/release ] && [ ! -L target/release/piduf ] || fail "target/release/piduf is not a plain file"
+    mkdir -p .dev/release
+    cp target/release/piduf .dev/release/piduf.bin; cp launcher/piduf icons/piduf.svg install.sh .dev/release/
+    (cd .dev/release && date +%s > scanned && sha256sum piduf.bin piduf piduf.svg install.sh scanned > SHA256SUMS)
+    echo "dev: ready in .dev/release" ;;
+  *) sed -n '2,18p' "$0"; [ "$cmd" = help ] || exit 2 ;;
+esac

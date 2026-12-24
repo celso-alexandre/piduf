@@ -1,3 +1,4 @@
 /target/
+/.dev/
 __pycache__/
 .qmlls.ini

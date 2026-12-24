@@ -1,0 +1,24 @@
+# Build scripts and proc macros accepted with ./dev review --accept.
+# The first list (2026-12) was searched for programs started, files and network, not read line by line.
+anyhow 1.0.104 custom-build 330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470
+cxx 1.0.205 custom-build c8a02bfeba9074b2bbb39492c9b0908ec854f455a3cccdcde7a1de55e2315e40
+cxx-qt 0.10.0 custom-build af6a52cbe33f8a23c6cc7dafb628819b89af6536102c3976f5efc33a038d4a82
+cxx-qt-lib 0.10.0 custom-build 1e3c9fea8106d4bbe438d15c1242acd38f4869ca4f6d2a0b19e1f0dbbf23a50e
+cxx-qt-macro 0.10.0 proc-macro cb794f10a4d27bfbd810eb8bf7fd7d9a0b0b5cefcd86a4c7b13ae3f8d4fa0169
+cxxbridge-macro 1.0.205 proc-macro 423e795284a7f7b3f843c956a5322c4bc497b60c2dd1a6339da10313cb18d575
+getrandom 0.4.3 custom-build 300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099
+indoc 2.0.8 proc-macro a37b2691796cffeb8a8cd305ac66e65841559f147f4e63231d0eafa4db5384d1
+libc 0.2.191 custom-build 65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a
+link-cplusplus 1.0.12 custom-build 7f78c730aaa7d0b9336a299029ea49f9ee53b0ed06e9202e8cb7db9bae7b8c82
+proc-macro2 1.0.107 custom-build 985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9
+quote 1.0.47 custom-build 1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001
+rustversion 1.0.23 custom-build+proc-macro cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f
+scratch 1.0.9 custom-build d68f2ec51b097e4c1a75b681a8bec621909b5e91f15bb7b840c4f2f7b01148b2
+serde 1.0.230 custom-build 8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9
+serde_core 1.0.230 custom-build 10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28
+serde_derive 1.0.230 proc-macro b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e
+serde_json 1.0.154 custom-build e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6
+thiserror 1.0.69 custom-build b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52
+thiserror-impl 1.0.69 proc-macro 4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1
+zmij 1.0.23 custom-build 29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b
+serde_json 1.0.157 custom-build debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc

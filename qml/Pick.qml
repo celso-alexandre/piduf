@@ -7,14 +7,14 @@ ComboBox {
     font.pixelSize: 16
     textRole: "label"
     valueRole: "key"
-    palette.text: "#14222d"
-    palette.buttonText: "#14222d"
-    palette.base: "#ffffff"
-    palette.window: "#ffffff"
+    palette.text: Theme.ink
+    palette.buttonText: Theme.ink
+    palette.base: Theme.bg
+    palette.window: Theme.bg
     background: Rectangle {
         radius: 6
-        color: "#ffffff"
+        color: Theme.bg
         border.width: c.visualFocus ? 3 : 2
-        border.color: c.visualFocus ? "#f0a500" : "#9aa8b3"
+        border.color: c.visualFocus ? "#f0a500" : Theme.edge
     }
 }

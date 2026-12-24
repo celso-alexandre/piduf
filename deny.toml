@@ -1,0 +1,24 @@
+# Runs in ./dev scan. Any failure blocks a release.
+[graph]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[advisories]
+db-path = "/tmp/advisories"
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+ignore = []
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "Unicode-3.0", "Zlib"]
+confidence-threshold = 0.9
+private = { ignore = true }
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
