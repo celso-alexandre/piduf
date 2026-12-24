@@ -11,4 +11,9 @@ tar -C /tmp -czf "$top/SOURCES/piduf-$version-vendor.tar.gz" vendor
 rpmbuild -bb "$@" --define "_topdir $top" --define "_tmppath $top/tmp" --define "pkg_version $version" --define "_buildhost piduf" packaging/piduf.spec
 cp "$top"/RPMS/x86_64/*.rpm target/rpm/
 rm -rf "$top"
+# 0.1.0 installed where Qt was older than the one it was built with, and did not start.
+qt=$(rpm -q --qf '%{version}' qt6-qtbase-devel | grep -oE '^6[.][0-9]+')
+for part in qtbase qtdeclarative; do
+  rpm -qp --requires target/rpm/*.rpm | grep -qxF "qt6-$part(x86-64) >= $qt" || { echo "build-rpm: the package does not ask for qt6-$part $qt"; exit 1; }
+done
 ls -l target/rpm

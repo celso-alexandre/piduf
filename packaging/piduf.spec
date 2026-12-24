@@ -1,6 +1,8 @@
 # Built by packaging/build-rpm.sh, which passes the version and packs the crates after checking them.
 %global debug_package %{nil}
 %global _lto_cflags %{nil}
+# Qt marks its symbols "Qt_6", never 6.12: rpm cannot see that a program built with 6.12 does not start with 6.11.
+%global qt_built %(rpm -q --qf '%%{version}' qt6-qtbase-devel | grep -oE '^6[.][0-9]+' || echo missing)
 # It wants SELinux files that a build container does not have, and there is nothing here to link together.
 %undefine __brp_linkdupes
 
@@ -37,7 +39,8 @@ Requires:       cups-ipptool
 Requires:       qpdf-libs
 Requires:       glib2
 Requires:       systemd
-Requires:       qt6-qtdeclarative%{?_isa}
+Requires:       qt6-qtbase%{?_isa} >= %{qt_built}
+Requires:       qt6-qtdeclarative%{?_isa} >= %{qt_built}
 Requires:       qt6-qtsvg%{?_isa}
 Requires:       hicolor-icon-theme
 Requires:       (kdialog or zenity)
@@ -83,5 +86,8 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/*.metainfo.xml
 %{_metainfodir}/io.github.celso_alexandre.piduf.metainfo.xml
 
 %changelog
+* Thu Dec 24 2026 celso-alexandre - 0.1.1-1
+- Ask for the Qt it was built with: 0.1.0 installed on Qt 6.11 and did not start
+
 * Wed Dec 23 2026 celso-alexandre - 0.1.0-1
 - First package

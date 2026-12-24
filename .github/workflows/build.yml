@@ -38,6 +38,10 @@ jobs:
         id: week
         run: |
           printf '\n[main]\nkeepcache=True\nminrate=200k\ntimeout=10\nretries=20\nmax_parallel_downloads=10\n' > /etc/dnf/libdnf5.conf.d/90-ci.conf
+          # Built with the Qt Fedora 45 came with, the RPM runs there and on every later Qt 6. Built with a newer one it does not.
+          mkdir -p /etc/dnf/repos.override.d
+          printf '[updates]\nexcludepkgs=qt6-*\n' > /etc/dnf/repos.override.d/90-qt.repo
+          dnf --dump-repo-config=updates | grep '^excludepkgs = qt6-'
           dnf --dump-main-config | grep -E '^(keepcache|minrate|timeout|retries|max_parallel_downloads) '
           echo "week=$(date +%G-%V)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v6
