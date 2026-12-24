@@ -32,7 +32,21 @@ jobs:
       LANG: C.UTF-8
       PIDUF_CPUS: 4
     steps:
+      # A slow mirror once took 53 minutes here: leave one that stays under 200 KB/s for 10 seconds, and keep the packages
+      # for the week. dnf still checks the signature of each one.
+      - name: Mirrors
+        id: week
+        run: |
+          printf '\n[main]\nkeepcache=True\nminrate=200k\ntimeout=10\nretries=20\nmax_parallel_downloads=10\n' > /etc/dnf/libdnf5.conf.d/90-ci.conf
+          dnf --dump-main-config | grep -E '^(keepcache|minrate|timeout|retries|max_parallel_downloads) '
+          echo "week=$(date +%G-%V)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: /var/cache/libdnf5/*/packages
+          key: dnf-fedora45-${{ steps.week.outputs.week }}
+          restore-keys: dnf-fedora45-
       - name: Tools
+        timeout-minutes: 15
         run: >
           dnf install -y --setopt=install_weak_deps=False
           git-core rust cargo cargo-deny gcc-c++ rpm-build appstream desktop-file-utils jq iproute util-linux procps-ng glibc-langpack-pt

@@ -41,7 +41,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - run: dnf install -y --setopt=install_weak_deps=False gh git-core rpm-sign createrepo_c gnupg2
+      - run: dnf install -y --setopt=install_weak_deps=False --setopt=minrate=200k --setopt=timeout=10 --setopt=retries=20 gh git-core rpm-sign createrepo_c gnupg2
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
