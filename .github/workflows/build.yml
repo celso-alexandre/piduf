@@ -1,0 +1,76 @@
+name: Build
+
+# Every push and pull request, and release.yml before it signs: scan, tests, the RPM, and that RPM installed and tried.
+# Not here, only in ./dev check on a computer: the pictures of every screen, the screen tests inside the sandbox, the
+# limits of the build container, and real windows on Wayland.
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  rpm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container:
+      image: registry.fedoraproject.org/fedora:45
+      # bubblewrap inside the container, and builds without network, need it.
+      options: --privileged
+    env:
+      CARGO_HOME: /var/cargo
+      QT_QPA_PLATFORM: offscreen
+      QT_QUICK_BACKEND: software
+      XDG_RUNTIME_DIR: /tmp/run
+      LANG: C.UTF-8
+      PIDUF_CPUS: 4
+    steps:
+      - name: Tools
+        run: >
+          dnf install -y --setopt=install_weak_deps=False
+          git-core rust cargo cargo-deny gcc-c++ rpm-build appstream desktop-file-utils jq iproute util-linux procps-ng glibc-langpack-pt
+          qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg qt6-qtwayland cups cups-devel cups-client cups-filters cups-ipptool
+          cairo-devel glib2-devel poppler-glib poppler-utils qpdf-libs ghostscript bubblewrap dbus-daemon python3-gobject
+          google-noto-sans-fonts dejavu-sans-fonts liberation-fonts
+          rpm-sign createrepo_c gnupg2
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Fetch the crates and the advisories (runs no crate code)
+        run: |
+          git config --global --add safe.directory '*'
+          cargo update --dry-run --quiet
+          cargo fetch --locked
+          cargo deny fetch db
+          # The places ./dev uses. scripts/inside.sh checks each crate against Cargo.lock before unpacking it.
+          mkdir /crates
+          mv /tmp/advisories /advisories
+          mv "$CARGO_HOME"/registry/cache/index.crates.io-* /crates/0
+          mv "$CARGO_HOME/registry/index" /index
+          ln -s "$PWD" /src
+      - name: Scan
+        run: |
+          unshare -n bash scripts/inside.sh python3 -I scripts/scan.py --max-days 7
+          dnf makecache
+          bash scripts/system.sh 7
+          python3 -I scripts/secrets.py
+      - name: Tests, without network
+        run: unshare -n bash scripts/inside.sh bash scripts/ci.sh
+      - name: RPM, without network
+        run: unshare -n bash scripts/inside.sh bash packaging/build-rpm.sh
+      - name: Install it from a repository signed with a throwaway key, and try to escape from its sandbox
+        env:
+          PIDUF_DNF: --repo=fedora --repo=updates
+        run: bash packaging/try-repo.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rpm
+          path: target/rpm/*.rpm
+          if-no-files-found: error

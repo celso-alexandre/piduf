@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Piduf
+Comment=Read and print PDF files
+Comment[pt_BR]=Ler e imprimir PDF
+Exec=/usr/bin/piduf %F
+Icon=piduf
+Categories=Office;Viewer;
+MimeType=application/pdf;
+StartupWMClass=piduf

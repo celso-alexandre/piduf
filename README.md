@@ -32,6 +32,28 @@ No program can see what comes out of the printer, so Piduf offers a test: "Testa
 - **Paper.** From 88 x 125 mm to A4 or Letter, fed standing.
 - **Scanner.** Through SANE's `scanimage` (package sane-backends, optional), or an image from any other program: PDF, PNG or JPEG that says its resolution. A network scanner needs the firewall to let `/usr/bin/scanimage` reach it.
 
+## Install
+
+Fedora 45, x86-64. The packages and the repository are signed; dnf checks both.
+
+```sh
+sudo dnf config-manager addrepo --from-repofile=https://celso-alexandre.github.io/piduf/rpm/piduf.repo
+sudo dnf install piduf          # shows the key's fingerprint and asks
+sudo dnf upgrade piduf          # update; a plain dnf upgrade does it too
+sudo dnf downgrade piduf-0.1.0  # any older version is still there
+sudo dnf remove piduf && sudo rm /etc/yum.repos.d/piduf.repo
+```
+
+It is offered for PDF files, but does not make itself the default reader: `gio mime application/pdf piduf.desktop` does.
+
+A copy installed for one user by `./install.sh` hides the package, in the terminal and in the menu, and gets no updates. Close Piduf and remove it; settings and printer tests stay:
+
+```sh
+rm -f ~/.local/bin/piduf ~/.local/share/applications/piduf.desktop ~/.local/share/icons/hicolor/scalable/apps/piduf.svg
+rm -rf ~/.local/lib/piduf
+update-desktop-database ~/.local/share/applications; hash -r
+```
+
 ## Build
 
 Needs podman, Rust (see `.tool-versions`), cargo-deny, qpdf-libs, and Qt 6, CUPS and cairo with their development files.
@@ -46,8 +68,11 @@ The tests also need Python 3 with PyGObject, `dbus-run-session` and Qt Quick Tes
 ./dev check              # scan, all tests, a picture of each screen, attempts to escape from the sandbox
 ./dev release            # the same, then the program in .dev/release
 ./install.sh             # installs that release for the current user; --default makes it the PDF reader
+./dev rpm                # the RPM, in target/rpm
 piduf --conferir         # tries every queue with held jobs, prints nothing
 ```
+
+A tag `v` + the version of `Cargo.toml` makes GitHub test, build, sign and publish the RPM (`.github/workflows/release.yml`). It refuses without the secrets `RPM_GPG_PRIVATE_KEY` (armored, without a passphrase) and `RPM_GPG_KEY_ID` (the full fingerprint). Older versions come from the GitHub releases, so do not delete those.
 
 Crate code never runs on the host: `./dev` uses throwaway containers without network, home folder or git history, where only `target/` can be written. Do not run `cargo` here directly, and turn off build scripts and proc macros in your editor's rust-analyzer, which would run them on the host.
 
@@ -55,7 +80,7 @@ Crate code never runs on the host: `./dev` uses throwaway containers without net
 
 ## Sandbox
 
-`launcher/piduf` is what people start. It is one Python file that uses only the standard library, and it runs the program inside bubblewrap:
+`launcher/piduf` is what people start. From `/usr/bin` it only ever starts the package's `/usr/libexec/piduf/piduf`. It is one Python file that uses only the standard library, and it runs the program inside bubblewrap:
 
 - no home folder, network, D-Bus or other processes, and no other program to start;
 - each PDF arrives as a file already open, read-only; only `~/.config/piduf` and `~/.cache/piduf` can be written;

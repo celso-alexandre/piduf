@@ -25,7 +25,7 @@ RULES = {
     "password in an address": r"[a-z][a-z0-9+.-]*://[^\s/:@\"'{}]+:[^\s/@\"'{}]+@",
     "password": r"(?i)\b(password|passwd|senha|secret|api_?key|token)\b[\"']?\s*[:=]\s*[\"'][^\"'\s{}$<>]{8,}[\"']",
     "home folder": r"/home/(?!piduf\b|USER\b|\$|\{|<|\")[a-z_][\w-]*",
-    "this user's name": rf"(?i)\b{re.escape(me)}\b" if len(me) > 3 else None,
+    "this user's name": rf"(?i)\b{re.escape(me)}\b" if len(me) > 3 and me not in ("root", "runner") else None,
     "this computer's name": rf"(?i)\b{re.escape(host)}\b" if len(host) > 3 and host not in ("localhost", "fedora", "linux") else None,
     "e-mail": r"\b[\w.+-]+@(?!example\.)[\w-]+\.[a-z]{2,}\b",
     "private address": r"\b(192\.168|10\.\d{1,3}|172\.(1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b",

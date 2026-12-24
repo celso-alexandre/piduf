@@ -22,7 +22,7 @@ PROGRAM = ["Cargo.toml", "Cargo.lock", ".tool-versions", "build.rs", "cpp/*", "i
 TRIAL = ["src/measure.rs", "src/scanner.rs", "src/testpage.rs", "src/trial.rs", "src/verified.rs", "qml/TestView.qml", "qml/Glass.qml"]
 SCREEN = ["tests/ui/Steps.qml", "tests/ui/run.py", "tests/ui/cups.py", "tests/ui/make.py", "tests/ui/portal.py", "tests/ui/*.ppd", "scripts/inside.sh", "dev"]
 SANDBOX = ["launcher/*", "tests/sandbox/*", "tests/ui/glass.py"]
-CORE = ["sandbox::ui::keys", "sandbox::ui::print", "unit::core"]
+CORE = ["sandbox::ui::keys", "sandbox::ui::print", "unit::core", "launcher"]
 
 
 def words(text):
@@ -56,6 +56,7 @@ def parts():
              PROGRAM + ["tests/sandbox/probe.rs", "scripts/private.sh", "scripts/inside.sh", "dev"], TEST_ONLY, slots=4, about=60),
         Part("unit-tests", inside("bash", "scripts/unit.sh"), PROGRAM + ["tests/ui/*.ppd", "scripts/unit.sh", "scripts/inside.sh", "dev"], ["qml/*"], slots=4, about=70),
         Part("limits", ["./dev", "limits"], ["dev", "scripts/limits.sh", "scripts/inside.sh"], about=1),
+        Part("launcher", ["python3", "-I", "tests/launcher.py"], ["launcher/*", "tests/launcher.py"], about=1),
     ]
     unit = lambda name, more, inputs, without=(), slots=3, about=20: Part(name, inside("target/unit", "--test-threads", str(slots), *more), inputs, without, slots, ("unit-tests",), about)
     rust = ["Cargo.toml", "Cargo.lock", ".tool-versions", "src/*", "tests/ui/*.ppd", "scripts/unit.sh"]

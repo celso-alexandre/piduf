@@ -11,6 +11,7 @@
 #   ./dev limits                   checks what crate code can reach in the container
 #   ./dev check                    the scan, and every test that has not passed on exactly these files and programs
 #   ./dev release                  check, then .dev/release: the only thing install.sh accepts
+#   ./dev rpm                      the RPM in target/rpm, built offline
 #   ./dev gate-test                proves that a bad crate, stale data or a missing tool blocks a release
 #   ./dev review [--accept]        lists new build scripts and proc macros; --accept after reading them
 #   ./dev add NAME@VERSION         adds or updates a crate, then scans; undone if anything fails (network)
@@ -109,6 +110,8 @@ case $cmd in
   shot) offline -- bash -c 'cargo build --release --locked --offline --quiet && pdf=$1 && shift && scripts/screens.sh shot "${@/%/:1:$pdf}"' - "$@" ;;
   sandbox) tested test sandbox:: ;;
   limits) limits ;;
+  # This computer's packages stand in for the BuildRequires: Rust here is not an RPM.
+  rpm) offline -- bash packaging/build-rpm.sh --nodeps ;;
   inside) offline -- "$@" ;;
   scan) scan ;;
   check) scan; tested check "$@" ;;
@@ -138,5 +141,5 @@ case $cmd in
     cp .dev/build/piduf .dev/release/piduf.bin; cp launcher/piduf icons/piduf.svg install.sh .dev/release/
     (cd .dev/release && date +%s > scanned && sha256sum piduf.bin piduf piduf.svg install.sh scanned > SHA256SUMS)
     echo "dev: ready in .dev/release" ;;
-  *) sed -n '2,17p' "$0"; [ "$cmd" = help ] || exit 2 ;;
+  *) sed -n '2,18p' "$0"; [ "$cmd" = help ] || exit 2 ;;
 esac

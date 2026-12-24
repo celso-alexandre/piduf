@@ -1,0 +1,90 @@
+name: Release
+
+# A tag v<version of Cargo.toml> builds and tests the RPM, signs it, keeps it in a GitHub release, and publishes the dnf
+# repository on GitHub Pages: https://celso-alexandre.github.io/piduf/rpm/
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency: pages
+
+jobs:
+  ready:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Refuse without the key, or when the tag is not the version
+        env:
+          KEY: ${{ secrets.RPM_GPG_PRIVATE_KEY }}
+          KEY_ID: ${{ secrets.RPM_GPG_KEY_ID }}
+        run: |
+          [ -n "$KEY" ] && [ -n "$KEY_ID" ] || { echo "::error::RPM_GPG_PRIVATE_KEY and RPM_GPG_KEY_ID are not set"; exit 1; }
+          grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml || { echo "::error::$GITHUB_REF_NAME is not the version in Cargo.toml"; exit 1; }
+
+  build:
+    needs: ready
+    uses: ./.github/workflows/build.yml
+
+  sign:
+    needs: build
+    runs-on: ubuntu-24.04
+    container: registry.fedoraproject.org/fedora:45
+    permissions:
+      contents: write
+    steps:
+      - run: dnf install -y --setopt=install_weak_deps=False gh git-core rpm-sign createrepo_c gnupg2
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: rpm
+          path: new
+      - name: Older versions, which stay installable
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir old
+          gh release list -R "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName' > tags
+          while read -r tag; do
+            [ "$tag" = "$GITHUB_REF_NAME" ] || gh release download "$tag" -R "$GITHUB_REPOSITORY" --pattern '*.rpm' --dir old
+          done < tags
+      - name: Sign and write the repository
+        env:
+          RPM_GPG_PRIVATE_KEY: ${{ secrets.RPM_GPG_PRIVATE_KEY }}
+          RPM_GPG_KEY_ID: ${{ secrets.RPM_GPG_KEY_ID }}
+        run: |
+          shopt -s nullglob
+          bash packaging/repo.sh site new/*.rpm old/*.rpm
+      - name: Keep the signed RPM in a GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --verify-tag --title "Piduf $GITHUB_REF_NAME" --notes "How to install: see the README."
+          gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber new/*.rpm
+      # Each deployment replaces the whole site: a Flatpak repository goes in site/flatpak, before this step.
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  publish:
+    needs: sign
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: https://celso-alexandre.github.io/piduf/rpm/piduf.repo
+    steps:
+      - uses: actions/deploy-pages@v5

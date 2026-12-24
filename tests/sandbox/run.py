@@ -1,5 +1,6 @@
 """run.py <piduf> <probe> <part>: starts them inside the real sandbox, in a decoy home, and checks what gets out and what
-still works. The parts: probe, broker, window, queues, ending, and ui::NAME PDF SCALE. Each run has a home of its own."""
+still works. The parts: probe, broker, window, queues, ending, and ui::NAME PDF SCALE. Each run has a home of its own.
+With PIDUF_LAUNCHER=/usr/bin/piduf it tests the installed package, for probe, window and queues (see packaging/try.sh)."""
 import fcntl, json, os, pathlib, re, shutil, socket, subprocess, sys, tempfile, threading, time
 
 here = pathlib.Path(__file__).resolve().parent
@@ -25,6 +26,7 @@ for p in (piduf, probe):
     if pathlib.Path(p).is_symlink() or not pathlib.Path(p).is_file():
         sys.exit(f"sandbox: {p} is not a plain file")
 part = sys.argv[3]
+installed = os.environ.get("PIDUF_LAUNCHER")
 bad = []
 
 
@@ -75,7 +77,7 @@ with tempfile.TemporaryDirectory(prefix="decoy-", dir=place) as folder:
     make(home / "other.pdf")
     before = pdf.read_bytes(), pdf.stat().st_mode
     cups = Cups(home / "cups.sock")
-    env = {"HOME": str(home), "XDG_RUNTIME_DIR": str(home / "run"), "PATH": "/usr/bin", "LANG": "pt_BR.UTF-8", "SSH_AUTH_SOCK": "decoy", "DECOY_TOKEN": "decoy"}
+    env = {"HOME": str(home), "XDG_RUNTIME_DIR": str(home / "run"), "PATH": "/usr/bin", "LANG": "pt_BR.UTF-8", "SSH_AUTH_SOCK": "decoy", "DECOY_TOKEN": "decoy"} | ({"PIDUF_LAUNCHER": installed} if installed else {})
 
     # A scanner that only exists here.
     (home / "scan").mkdir()
@@ -95,7 +97,7 @@ with tempfile.TemporaryDirectory(prefix="decoy-", dir=place) as folder:
         (home / "settings.json").write_text(json.dumps({"cups": str(home / "cups.sock"), "queues": f"ipp://localhost:{cups.port}/printers/", "asked": str(home / "asked"), "code": code, "picked": picked, "scanimage": str(home / "scan/scanimage")}))
 
     def start(app, *arguments, more={}, **options):
-        return subprocess.Popen([sys.executable, "-I", str(here / "start.py"), str(home / "settings.json"), "--app", app, *arguments], env=env | more, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
+        return subprocess.Popen([sys.executable, "-I", str(here / "start.py"), str(home / "settings.json"), *([] if installed else ["--app", app]), *arguments], env=env | more, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
 
     complaints = []
 

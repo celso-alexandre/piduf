@@ -2,7 +2,7 @@
 import importlib.machinery, importlib.util, json, os, pathlib, subprocess, sys
 
 here = pathlib.Path(__file__).resolve().parent
-loader = importlib.machinery.SourceFileLoader("piduf_launcher", str(here.parents[1] / "launcher/piduf"))
+loader = importlib.machinery.SourceFileLoader("piduf_launcher", os.environ.get("PIDUF_LAUNCHER") or str(here.parents[1] / "launcher/piduf"))
 sys.dont_write_bytecode = True
 launcher = importlib.util.module_from_spec(importlib.util.spec_from_loader("piduf_launcher", loader))
 loader.exec_module(launcher)

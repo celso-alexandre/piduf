@@ -16,6 +16,7 @@ RUN = pathlib.Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{UID}")
 CONFIG = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config")
 CACHE = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache")
 DATA = pathlib.Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share")
+PACKAGED = "/usr/libexec/piduf/piduf"
 INNER_HOME = "/home/piduf"
 INNER_RUN = "/run/user/piduf"
 CUPS = "/run/cups/cups.sock"
@@ -870,11 +871,19 @@ def visitor(client, sock):
                 close(files)
 
 
-def main():
-    arguments = sys.argv[1:]
-    app = HERE.parent / "lib/piduf/piduf"
+def find_program(here, arguments):
+    """The program to start, and the arguments left. The launcher of the package starts only the program of the package."""
+    if here == pathlib.Path("/usr/bin"):
+        if arguments[:1] == ["--app"]:
+            sys.exit("piduf: --app não vale no Piduf instalado pelo sistema")
+        return pathlib.Path(PACKAGED), arguments
     if arguments[:1] == ["--app"]:
-        app, arguments = pathlib.Path(arguments[1]).resolve(), arguments[2:]
+        return pathlib.Path(arguments[1]).resolve(), arguments[2:]
+    return here.parent / "lib/piduf/piduf", arguments
+
+
+def main():
+    app, arguments = find_program(HERE, sys.argv[1:])
     if os.uname().machine != "x86_64":
         sys.exit("piduf: o isolamento só foi feito para x86_64")
     checking = arguments == ["--conferir"]

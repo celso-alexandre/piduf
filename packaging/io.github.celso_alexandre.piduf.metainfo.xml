@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.celso_alexandre.piduf</id>
+  <name>Piduf</name>
+  <summary>PDF reader that prints what it shows</summary>
+  <summary xml:lang="pt_BR">Leitor de PDF que imprime o que mostra</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <developer id="io.github.celso_alexandre">
+    <name>celso-alexandre</name>
+  </developer>
+  <description>
+    <p>Piduf builds the final sheet itself, previews that same file and prints it with scaling off. It runs in a sandbox without network or access to the home folder.</p>
+    <p xml:lang="pt_BR">O Piduf monta a folha final, mostra esse mesmo arquivo e o imprime sem mudar a escala. Roda isolado, sem rede e sem acesso à pasta pessoal.</p>
+  </description>
+  <launchable type="desktop-id">piduf.desktop</launchable>
+  <url type="homepage">https://github.com/celso-alexandre/piduf</url>
+  <content_rating type="oars-1.1"/>
+</component>
