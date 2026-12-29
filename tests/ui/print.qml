@@ -5,7 +5,7 @@ Steps {
     id: t
     property var seen: []
     property var passes: []
-    function printers() { const p = paper("A4", 595.28, 841.89); return ["piduf-teste-a", "piduf-teste-estraga"].map((n, i) => ({ name: n, info: n, model: "Teste", device: "x" + i, "default": i === 0, ppd: decodeURIComponent(Qt.resolvedUrl("test.ppd").toString().replace("file://", "")), paper: "A4", papers: [p], options: {} })) }
+    function printers() { const p = paper("A4", 595.28, 841.89); return ["piduf-teste-a", "piduf-teste-estraga", "piduf-teste-ocupada"].map((n, i) => ({ name: n, info: n, model: "Teste", device: "x" + i, "default": i === 0, ppd: decodeURIComponent(Qt.resolvedUrl("test.ppd").toString().replace("file://", "")), paper: "A4", papers: [p], options: {} })) }
     readonly property var jobs: JSON.parse(view.backend.queueJson || "{\"active\":[],\"done\":[]}")
     function note() {
         const p = view.progress
@@ -39,6 +39,9 @@ Steps {
         }],
         ["no way to print it anyway", () => {}, () => ["Conferir de novo", "Voltar ao PDF", "Mudar os ajustes"].every(b => button(b)) && all(i => i.kind !== undefined && /mprimir/.test(i.text), view).length === 0],
         ["still nothing new in the queue", () => view.backend.refreshQueue(), n => n > 30 && jobs.active.length === 0 && jobs.done.length === 1],
-        ["the mark goes with the problem", () => click(button("Mudar os ajustes")), () => !view.sending && all(i => i.objectName === "mark").length === 0]
+        ["the mark goes with the problem", () => click(button("Mudar os ajustes")), () => !view.sending && all(i => i.objectName === "mark").length === 0],
+        ["a busy printer", () => view.chooseQueue(2), () => settled() && view.ready],
+        ["the job waits its turn, and the screen says so", () => send(), () => view.problem === "" && view.stage === 3 && view.waiting && says("Esperando a impressão anterior terminar."), 3000],
+        ["then it prints", () => {}, () => view.problem === "" && view.stage === 4 && !view.waiting, 3000]
     ]
 }

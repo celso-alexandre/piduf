@@ -8,7 +8,7 @@ from pathlib import Path
 
 INTEGER, ENUM, BOOLEAN, NAME, KEYWORD, URI, CHARSET, LANGUAGE = 0x21, 0x23, 0x22, 0x42, 0x44, 0x45, 0x47, 0x48
 OPERATION, JOB, PRINTER = 1, 2, 4
-HELD, PROCESSING, CANCELED, COMPLETED = 4, 5, 7, 9
+PENDING, HELD, PROCESSING, CANCELED, COMPLETED = 3, 4, 5, 7, 9
 
 
 def attribute(tag, name, value):
@@ -129,6 +129,8 @@ class Cups:
                 + attribute(KEYWORD, "printer-state-reasons", "none") + attribute(BOOLEAN, "printer-is-accepting-jobs", 1) + attribute(URI, "device-uri", "file:///dev/null"))
 
     def state(self, job):
+        if job["queue"] == "piduf-teste-ocupada" and job["state"] == PROCESSING and time.monotonic() - job["released"] < 1:
+            return PENDING  # behind another job
         if job["state"] == PROCESSING and time.monotonic() - job["released"] > 0.33:
             job["state"] = COMPLETED
         return job["state"]

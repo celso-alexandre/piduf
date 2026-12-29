@@ -86,6 +86,9 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/*.metainfo.xml
 %{_metainfodir}/io.github.celso_alexandre.piduf.metainfo.xml
 
 %changelog
+* Tue Dec 29 2026 celso-alexandre - 0.1.2-1
+- A job sent while the printer is busy waits in the queue instead of being refused
+
 * Thu Dec 24 2026 celso-alexandre - 0.1.1-1
 - Ask for the Qt it was built with: 0.1.0 installed on Qt 6.11 and did not start
 

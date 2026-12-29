@@ -252,6 +252,16 @@ fn state_problem(a: &Attrs) -> Option<String> {
     (a.get("printer-is-accepting-jobs").is_some_and(|v| v == "false")).then(|| "A fila está recusando impressões.".to_string())
 }
 
+/// The same for the printer behind the queue. Some printers, such as the Epson L4260, take one job at a time
+/// and accept no other while they print. That is no fault: the job waits its turn in the queue.
+fn device_problem(a: &Attrs) -> Option<String> {
+    let is = |name: &str, value: &str| a.get(name).is_some_and(|v| v == value);
+    let refuses = is("printer-is-accepting-jobs", "false");
+    let mut rest = a.clone();
+    rest.remove("printer-is-accepting-jobs");
+    state_problem(&rest).or_else(|| (refuses && !is("printer-state", "processing")).then(|| "A impressora está recusando impressões.".to_string()))
+}
+
 /// What is wrong right now, asking the queue and then the printer itself.
 pub fn printer_problem(name: &str) -> Result<Option<String>, String> {
     let uri = printer_uri(name);
@@ -261,7 +271,7 @@ pub fn printer_problem(name: &str) -> Result<Option<String>, String> {
     }
     if guard::active() {
         return Ok(match guard::printer(name)? {
-            Some(attrs) => state_problem(&attrs),
+            Some(attrs) => device_problem(&attrs),
             None => Some(SILENT.into()),
         });
     }
@@ -279,7 +289,7 @@ pub fn printer_problem(name: &str) -> Result<Option<String>, String> {
     let answer = request(http, &format!("/{path}"), GET_PRINTER, &[("printer-uri", Value::Uri(&device))]);
     unsafe { httpClose(http) };
     match answer {
-        Ok(list) => Ok(list.first().and_then(state_problem)),
+        Ok(list) => Ok(list.first().and_then(device_problem)),
         Err(e) => {
             eprintln!("piduf: {device}: {e}");
             Ok(Some(SILENT.into()))
@@ -542,6 +552,22 @@ mod tests {
         got.insert("print-scaling".into(), "auto".into());
         got.remove("copies");
         assert_eq!(wrong_settings(&asked, &got).len(), 2);
+    }
+
+    #[test]
+    fn a_busy_printer_lets_the_job_wait_in_the_queue() {
+        let state = |state: &str, accepting: &str, reasons: &str| -> Attrs {
+            [("printer-state", state), ("printer-is-accepting-jobs", accepting), ("printer-state-reasons", reasons)].map(|(k, v)| (k.to_string(), v.to_string())).into()
+        };
+        // What the L4260 answers while it prints.
+        assert_eq!(device_problem(&state("processing", "false", "none")), None);
+        assert_eq!(device_problem(&state("idle", "true", "none")), None);
+        assert_eq!(device_problem(&state("idle", "false", "none")).as_deref(), Some("A impressora está recusando impressões."));
+        // Busy does not hide a real fault.
+        assert_eq!(device_problem(&state("processing", "false", "media-empty-error")).as_deref(), Some("A impressora está sem papel."));
+        assert!(device_problem(&state("stopped", "false", "none")).is_some());
+        // The queue itself refusing is still a reason to stop.
+        assert_eq!(state_problem(&state("processing", "false", "none")).as_deref(), Some("A fila está recusando impressões."));
     }
 
     #[test]

@@ -55,6 +55,7 @@ RowLayout {
     property var tested: null
     // The job went another way than the test page did.
     property bool untested: false
+    property bool waiting: false
 
     readonly property var groups: {
         const out = []
@@ -219,7 +220,7 @@ RowLayout {
     }
     function send() {
         if (!current) return
-        problem = ""; mark = null; found = []; progress = null; stopping = false; untested = false; stage = 0; job = 0; run++
+        problem = ""; mark = null; found = []; progress = null; stopping = false; untested = false; waiting = false; stage = 0; job = 0; run++
         backend.print(JSON.stringify(request()))
     }
     function shortName(p) { const t = p.info.split(" - ").pop().replace(/^papel /i, "").replace(/ \d+ ?g$/, ""); return t.charAt(0).toUpperCase() + t.slice(1) }
@@ -279,6 +280,7 @@ RowLayout {
             const s = JSON.parse(text)
             if (s.run !== view.run) return
             view.stage = s.step
+            view.waiting = !!s.waiting
             view.progress = s.of > 1 ? s : null
             if (s.job) view.job = s.job
             if (s.pdf !== undefined) view.untested = !!view.tested && typeof view.tested.pdf === "boolean" && view.tested.pdf !== s.pdf
@@ -758,7 +760,7 @@ RowLayout {
                 color: Theme.warn
                 Text { id: why; anchors { fill: parent; margins: 16 } wrapMode: Text.Wrap; font.pixelSize: 17; color: Theme.ink; text: view.problem + (view.stage < 3 ? "\nNada foi impresso." : "") }
             }
-            Text { visible: view.stage === 3 && view.problem === ""; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 16; color: Theme.soft; text: "Pode voltar ao PDF. A impressão continua e aparece na fila." }
+            Text { visible: view.stage === 3 && view.problem === ""; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 16; color: Theme.soft; text: (view.waiting ? "Esperando a impressão anterior terminar.\n" : "") + "Pode voltar ao PDF. A impressão continua e aparece na fila." }
             Text { visible: view.untested && view.problem === ""; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 16; color: Theme.soft; text: "Esta impressão foi por um caminho que o teste da impressora não conferiu. Olhe a primeira folha." }
             Item { Layout.fillHeight: true }
             Btn { visible: view.found.length > 0; Layout.fillWidth: true; implicitHeight: 48; kind: "line"; text: "Imprimir assim mesmo"; onClicked: { for (const n of view.found) view.agree(n, true); view.send() } }

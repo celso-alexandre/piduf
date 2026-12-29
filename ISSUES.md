@@ -7,7 +7,7 @@ Newest first. An issue moves to Fixed only when a test covers it; the name of th
 
 - [ ] **No real page printed yet.** Held jobs were checked on five real queues; paper was not.
 - [ ] **Finished page images were never sent to a real queue.** The files agree with what CUPS makes from the same PDF, and the whole print was tried on a pretend CUPS only. `piduf --conferir` tries them on real queues with held jobs.
-- [ ] **Borderless paper is untested.** The printer may enlarge the page by itself.
+- [ ] **Borderless paper does not come out borderless on the L4260.** One sheet at 100% lost about 1 mm at an edge. CUPS sends margins of 0 for `A4.Borderless` (its `ipp` backend, tried on a pretend printer), but the printer recorded 3 mm for that job. Not known yet: whether it refuses borderless for that kind of paper, and whether the margin explains the whole loss. The screen shows the sheet as whole and gives no warning.
 - [ ] **The printer test never met a real printer or scanner.** Its page, its measurements and `scanimage` were only tried on simulated scans and a pretend scanner. The 0.5% and 0.5 mm are from there.
 - [ ] **Network scanners are untested.** With a firewall that denies by default, `/usr/bin/scanimage` needs a rule before it can find or use one.
 - [ ] **The printer test does not notice a page printed upside down.** In the scan it looks the same as a sheet put the other way.
@@ -17,6 +17,7 @@ Newest first. An issue moves to Fixed only when a test covers it; the name of th
 
 ## Fixed
 
+- [x] While the printer was busy with another job, a new one was refused with "A fila está recusando impressões". The L4260 accepts no job while it prints; now the job waits in the queue, and the screen says so. `cups::a_busy_printer_lets_the_job_wait_in_the_queue`.
 - [x] Ctrl+F did nothing on the print screen. Now it goes back to the search box, except during a check. Shortcuts no longer depend on what the desktop calls "print" or "find". `ui::keys` and `sandbox::ui::keys` press every shortcut.
 - [x] A screen test with a wrong PDF name waited 90 seconds. It now says which names exist.
 - [x] With the real `ipptool`, which may print several JSON blocks and text around them, every print was refused. `sandbox::an answer in several blocks is read`; the sandbox tests use an `ipptool` that answers like that.

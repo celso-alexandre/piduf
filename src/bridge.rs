@@ -368,9 +368,16 @@ fn run_print(r: &PrintRequest, handle: &Handle) -> Result<(), Halt> {
         return Err(format!("Não consegui liberar a impressão: {e}").into());
     }
     self::tell(handle, json!({"run": run, "step": 3, "job": job, "pdf": route == Route::Pdf}));
+    let mut waiting = false;
     loop {
         std::thread::sleep(Duration::from_millis(300));
         let state = cups::job(job)?;
+        // Released and still pending: another job of this queue is at the printer.
+        let behind = state.get("job-state").is_some_and(|s| s == "pending");
+        if behind != waiting {
+            waiting = behind;
+            self::tell(handle, json!({"run": run, "step": 3, "job": job, "waiting": waiting}));
+        }
         match state.get("job-state").map(String::as_str) {
             Some("completed") => {
                 tell(4, job);
